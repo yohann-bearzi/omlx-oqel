@@ -1,0 +1,70 @@
+name: CI
+
+# The tests need an oMLX with quant-format plugins: the branch
+# quant-plugins-poc of the fork below.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  OMLX_REPOSITORY: yohann-bearzi/omlx
+  OMLX_REF: quant-plugins-poc
+
+jobs:
+  test:
+    # Metal: the kernels are compiled and run on the runner's GPU.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Check out oMLX
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ env.OMLX_REPOSITORY }}
+          ref: ${{ env.OMLX_REF }}
+          # Not ./omlx: pytest runs here, and a folder of that name can be
+          # imported in the place of the installed package.
+          path: deps/omlx
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install oMLX, then the plugin into the same environment
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ./deps/omlx
+          python -m pip install -e ".[test]"
+
+      # Nothing in the tests registers the format: oMLX finds it through the
+      # entry point of the installed package.
+      - name: Run the tests
+        run: python -m pytest -q
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Lint
+        run: |
+          python -m pip install ruff black
+          ruff check src tests bench
+          black --check src tests bench

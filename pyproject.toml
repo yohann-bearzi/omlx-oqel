@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omlx-oqel"
+version = "0.1.0"
+description = "oQeL: Lloyd-codebook quant formats (oQ2eL, oQ3eL, oQ4eL) for oMLX, as a plugin"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+keywords = ["omlx", "mlx", "quantization", "apple-silicon"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# oMLX itself is not listed: the plugin is installed into an oMLX environment,
+# and the oMLX that has quant-format plugins is a branch, not a release.
+dependencies = ["mlx>=0.32.4"]
+
+[project.optional-dependencies]
+test = ["pytest", "numpy"]
+
+[project.entry-points."omlx.quant_formats"]
+oqel = "omlx_oqel:FORMAT"
+
+[project.scripts]
+omlx-oqel = "omlx_oqel.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
+
+[tool.black]
+line-length = 88
+target-version = ["py311"]
