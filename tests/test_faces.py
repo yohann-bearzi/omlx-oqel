@@ -90,6 +90,7 @@ def test_a_layer_gets_the_face_of_its_bits(bits):
         tensors=FORMAT.tensors,
         tables=expected_tables,
         vpt=8,
+        reads=omlx_oqel.face._READS,
     )
     assert f"namespace omlx_{expected_key} {{" in face.source
     # Exact for any activations: the face computes in float32.

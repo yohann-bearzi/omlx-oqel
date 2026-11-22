@@ -14,13 +14,39 @@ and 8 (half a group) otherwise: the walk of MLX's own quantized mat-vec,
 whose last, partial block then has lanes of 8.
 """
 
-from functools import cache
 import struct
+from functools import cache
 
 import mlx.core as mx
-from omlx.formats import Dot, Table, Tile
+from omlx.formats import (
+    ApplyRead,
+    AuxType,
+    Dot,
+    DotReads,
+    LoadRead,
+    MaddRead,
+    Table,
+    Tile,
+    TileReads,
+    TypeParam,
+    WeightRead,
+)
 
 from . import codebook
+
+# The read members the face declares: oMLX emits these signatures into the
+# ``__OMLX_READ_<SLOT>__`` slots in the Metal below.
+_READS = DotReads(
+    load=LoadRead(input=TypeParam("XP"), returns=AuxType("Aux"), params=("x", "xt")),
+    madd=MaddRead(aux=AuxType("Aux"), params=("acc", "r", "xt", "")),
+    apply=ApplyRead(
+        aux=AuxType("Aux"),
+        params=("acc", "d", "xt", ""),
+        wrap=True,
+        wrap_indent="",
+    ),
+)
+_TILE_READS = TileReads(weight=WeightRead(params=("p", "codes", "i")))
 
 # The revision of oMLX's format contract that the Metal below is written
 # for. OQeLFormat states the same one.
@@ -157,8 +183,7 @@ struct Dot {
     }
 
     struct Aux {};
-    template <typename XP>
-    static Aux load(XP x, thread float* xt) {
+    __OMLX_READ_LOAD__ {
       copy(omlx_iota<VPT>(), x, xt);
       return {};
     }
@@ -183,8 +208,7 @@ struct Dot {
       ((sum = metal::fma(xt[I], float(d.w[I]), sum)), ...);
       return sum;
     }
-    static float apply(
-        float acc, thread const Decoded& d, thread const float* xt, Aux) {
+    __OMLX_READ_APPLY__ {
       return metal::fma(d.scale, dot(omlx_iota<VPT>(), d, xt), acc);
     }
     struct Chain {
@@ -194,7 +218,7 @@ struct Dot {
       template <int I>
       METAL_FUNC void level(half value) { sum = metal::fma(xt[I], float(value), sum); }
     };
-    static float madd(float acc, Row r, thread const float* xt, Aux) {
+    __OMLX_READ_MADD__ {
       const float scale = group_scale(*r.s);
       Chain chain{xt, 0.0f};
       Run<VPT>::read(r.lv, r.q, chain);
@@ -277,8 +301,7 @@ struct Dot {
     }
 
     struct Aux {};
-    template <typename XP>
-    static Aux load(XP x, thread float* xt) {
+    __OMLX_READ_LOAD__ {
       copy(omlx_iota<VPT>(), x, xt);
       return {};
     }
@@ -309,8 +332,7 @@ struct Dot {
        ...);
       return sum;
     }
-    static float apply(
-        float acc, thread const Decoded& d, thread const float* xt, Aux) {
+    __OMLX_READ_APPLY__ {
       return metal::fma(d.scale, dot_pairs(omlx_iota<VPT / 2>(), d, xt), acc);
     }
     template <int I>
@@ -329,7 +351,7 @@ struct Dot {
       ((sum = madd_pair<I>(sum, lv, bp, xt)), ...);
       return sum;
     }
-    static float madd(float acc, Row r, thread const float* xt, Aux) {
+    __OMLX_READ_MADD__ {
       const float scale = group_scale(*r.s);
       const device uint8_t* bp = (const device uint8_t*)r.q;
       return metal::fma(scale, madd_pairs(omlx_iota<VPT / 2>(), r.lv, bp, xt), acc);
@@ -389,6 +411,7 @@ def dot(bits: int, layout: codebook.Layout, vpt: int) -> Dot:
             tensors=("group_scales", "row_scales"),
             tables=(Table("pairs", mx.uint32, _pair_values(values)),),
             vpt=vpt,
+            reads=_READS,
         )
     key = f"oqel_b{bits}{layout.tag}"
     return Dot(
@@ -403,6 +426,7 @@ def dot(bits: int, layout: codebook.Layout, vpt: int) -> Dot:
         tensors=("group_scales", "row_scales"),
         tables=(Table("levels", mx.float16, values),),
         vpt=vpt,
+        reads=_READS,
     )
 
 
@@ -447,7 +471,7 @@ struct Tile {
       if constexpr (BITS == 4) return *((const device uint*)p);
       return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
     }
-    static float weight(thread const P& p, Codes codes, int i) {
+    __OMLX_READ_WEIGHT__ {
       const uint code = (codes >> (i * BITS)) & ((1u << BITS) - 1u);
       return p.levels[code] * p.scale;
     }
@@ -473,4 +497,5 @@ def tile(bits: int, layout: codebook.Layout) -> Tile:
         type=f"omlx_{key}::Tile",
         tensors=("group_scales", "row_scales"),
         tables=(Table("levels", mx.float32, layout.levels(bits)),),
+        reads=_TILE_READS,
     )
