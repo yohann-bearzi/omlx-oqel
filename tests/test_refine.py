@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -282,14 +284,328 @@ def test_refine_nonfinite_returns_none():
     w_inf[0, :] = mx.array(np.inf, mx.float32)
     pos_h = mx.array((np.eye(k) + 1e-3).astype(np.float32))
     assert refine.refine(w_inf, tensors, pos_h, 4, codebook.DEFAULT.levels(4)) is None
+    if mx.metal.is_available():
+        q_seven = mx.full((n, k), 7, dtype=mx.uint32)
+        q_nan = refine._kernel_refine(
+            w_nan,
+            codebook.pack_codes(q_seven, 4),
+            tensors["group_scales"],
+            tensors["row_scales"],
+            mx.eye(k),
+            4,
+            codebook.DEFAULT.levels(4),
+        )
+        mx.eval(q_nan)
+        assert int(q_nan[0, 0].item()) == 7
+        original_kernel = refine._kernel_refine
+        try:
+            refine._kernel_refine = lambda _w, codes, _s, _rs, _h, bits, _lvl: (
+                (1 << bits) - 1
+            ) - codebook.codes(codes, bits)
+            assert (
+                refine.refine(w, tensors, mx.eye(k), 4, codebook.DEFAULT.levels(4))
+                is None
+            )
+        finally:
+            refine._kernel_refine = original_kernel
     original = refine._nearest
     try:
         refine._nearest = lambda table, want: len(table) - 1 if want < 0 else 0
         assert (
-            refine.refine(w, tensors, mx.eye(k), 4, codebook.DEFAULT.levels(4)) is None
+            refine._refine_host(w, tensors, mx.eye(k), 4, codebook.DEFAULT.levels(4))
+            is None
         )
     finally:
         refine._nearest = original
+
+
+def test_refine_clamps_large_positive_want():
+    from omlx_oqel import refine
+
+    for bits in (2, 3, 4):
+        levels = codebook.DEFAULT.levels(bits)
+        count = 1 << bits
+        w = mx.zeros((1, 32), mx.float32)
+        w[0, 0] = mx.array(1.0, mx.float32)
+        q = mx.ones((1, 32), mx.uint32)
+        tensors = {
+            "codes": codebook.pack_codes(q, bits),
+            "group_scales": mx.ones((1, 2), mx.uint8),
+            "row_scales": mx.array([2.0**-33], mx.float32).astype(mx.bfloat16),
+        }
+        out = refine.refine(w, tensors, mx.eye(32), bits, levels)
+        assert out is not None, bits
+        assert int(codebook.codes(out["codes"], bits)[0, 0]) == count - 1, bits
+        host = refine._refine_host(w, tensors, mx.eye(32), bits, levels)
+        assert host is not None, bits
+        assert int(codebook.codes(host["codes"], bits)[0, 0]) == count - 1, bits
+        assert refine._nearest(np.asarray(levels, np.float64), 1e20) == count - 1
+
+
+def test_objective_mx_accumulates_multiple_chunks_and_catches_late_nonfinite():
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(10)
+    n, k = 16, 32
+    w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+    codes = mx.array(rng.integers(0, 16, (n, k)).astype(np.uint32))
+    tensors = {
+        "codes": codebook.pack_codes(codes, 4),
+        "group_scales": mx.array(rng.integers(1, 128, (n, k // 16)).astype(np.uint8)),
+        "row_scales": mx.array(rng.uniform(3.0, 8.0, (n,)).astype(np.float32)).astype(
+            mx.bfloat16
+        ),
+    }
+    decoded = refine._decoded(
+        tensors["codes"],
+        tensors["group_scales"],
+        tensors["row_scales"],
+        4,
+        codebook.DEFAULT.levels(4),
+    )
+    gram = mx.array(np.eye(k, dtype=np.float32))
+    assert np.isclose(
+        float(refine._objective_mx(decoded, w, gram, chunk_elems=128)),
+        refine._objective(np.asarray(decoded), np.asarray(w), np.asarray(gram)),
+    )
+    late = mx.array(np.asarray(w).copy())
+    late[-1, 0] = mx.array(np.nan, mx.float32)
+    assert not math.isfinite(
+        float(refine._objective_mx(decoded, late, gram, chunk_elems=128))
+    )
+
+
+def test_kernel_matches_the_host_descent():
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(9)
+    for bits in (2, 3, 4):
+        for n, k in ((1, 32), (8, 64), (4, 96), (16, 320)):
+            w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+            tensors = _build(rng, np.asarray(w), bits)
+            gram = _gram(rng, k)
+            gram_mx = mx.array(gram.astype(np.float32))
+            levels = codebook.DEFAULT.levels(bits)
+            host = refine._refine_host(w, tensors, gram_mx, bits, levels)
+            assert host is not None
+            kernel = refine._kernel_refine(
+                w,
+                tensors["codes"],
+                tensors["group_scales"],
+                tensors["row_scales"],
+                gram_mx,
+                bits,
+                levels,
+            )
+            mx.eval(kernel)
+            assert mx.array_equal(kernel, codebook.codes(host["codes"], bits))
+            got = refine.refine(w, tensors, gram_mx, bits, levels)
+            assert got is not None
+            assert mx.array_equal(got["codes"], host["codes"])
+
+
+def test_kernel_is_deterministic_on_real_shape():
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(0)
+    for bits in (2, 3, 4):
+        n, k = 8, 64
+        w_s = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+        t_s = _build(rng, np.asarray(w_s), bits)
+        g_s = mx.array(_gram(rng, k).astype(np.float32))
+        lv = codebook.DEFAULT.levels(bits)
+        q1 = refine._kernel_refine(
+            w_s, t_s["codes"], t_s["group_scales"], t_s["row_scales"], g_s, bits, lv
+        )
+        mx.eval(q1)
+        q2 = refine._kernel_refine(
+            w_s, t_s["codes"], t_s["group_scales"], t_s["row_scales"], g_s, bits, lv
+        )
+        mx.eval(q2)
+        assert mx.array_equal(q1, q2)
+
+    n, k = 640, 2560
+    w = mx.array((rng.normal(size=(n, k)) * 0.05).astype(np.float32))
+    tensors = _build(rng, np.asarray(w), 4)
+    a = rng.normal(size=(k, k)).astype(np.float32)
+    gram_np = a.T @ a + 3 * np.diag(np.diag(a.T @ a))
+    gram = mx.array(gram_np.astype(np.float32))
+    levels = codebook.DEFAULT.levels(4)
+    k1 = refine._kernel_refine(
+        w,
+        tensors["codes"],
+        tensors["group_scales"],
+        tensors["row_scales"],
+        gram,
+        4,
+        levels,
+    )
+    mx.eval(k1)
+    k2 = refine._kernel_refine(
+        w,
+        tensors["codes"],
+        tensors["group_scales"],
+        tensors["row_scales"],
+        gram,
+        4,
+        levels,
+    )
+    mx.eval(k2)
+    assert mx.array_equal(k1, k2)
+    r1 = refine.refine(w, tensors, gram, 4, levels)
+    r2 = refine.refine(w, tensors, gram, 4, levels)
+    assert r1 is not None and r2 is not None
+    assert mx.array_equal(r1["codes"], r2["codes"])
+    assert mx.array_equal(codebook.codes(r1["codes"], 4), k1)
+    before = _objective(
+        codebook.decode(
+            tensors["codes"],
+            tensors["group_scales"],
+            tensors["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w,
+        gram_np,
+    )
+    after = _objective(
+        codebook.decode(
+            r1["codes"],
+            r1["group_scales"],
+            r1["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w,
+        gram_np,
+    )
+    assert after < before
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_kernel_no_out_of_bounds_memory_access(bits):
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "from omlx_oqel import codebook, refine\n"
+        "rng = np.random.default_rng(11)\n"
+        f"bits = {bits}\n"
+        "levels = codebook.DEFAULT.levels(bits)\n"
+        "for n, k in ((1, 32), (4, 96), (16, 320)):\n"
+        "    w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))\n"
+        "    c = mx.array(rng.integers(0, 1 << bits, size=(n, k)).astype(np.uint32))\n"
+        "    p = codebook.pack_codes(c, bits)\n"
+        "    s = mx.array(rng.integers(1, 128, size=(n, k // 16)).astype(np.uint8))\n"
+        "    r = mx.array(rng.uniform(3.0, 8.0, size=(n,)).astype(np.float32))"
+        ".astype(mx.bfloat16)\n"
+        "    q = refine._kernel_refine(w, p, s, r, mx.eye(k), bits, levels)\n"
+        "    mx.eval(q)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "MTL_SHADER_VALIDATION": "1"},
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+def test_refine_accepts_bfloat16_weights_and_runs_multiple_sweeps():
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(13)
+    n, k = 16, 64
+    w_f32 = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+    w_bf16 = w_f32.astype(mx.bfloat16)
+    tensors = _build(rng, np.asarray(w_f32), 4)
+    gram_np = _gram(rng, k)
+    gram = mx.array(gram_np.astype(np.float32))
+    levels = codebook.DEFAULT.levels(4)
+    before = _objective(
+        codebook.decode(
+            tensors["codes"],
+            tensors["group_scales"],
+            tensors["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w_bf16,
+        gram_np,
+    )
+    multi = refine.refine(w_bf16, tensors, gram, 4, levels)
+    multi_host = refine._refine_host(w_bf16, tensors, gram, 4, levels)
+    assert multi is not None and multi_host is not None
+    assert mx.array_equal(multi["codes"], multi_host["codes"])
+    after_multi = _objective(
+        codebook.decode(
+            multi["codes"],
+            multi["group_scales"],
+            multi["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w_bf16,
+        gram_np,
+    )
+    assert after_multi < before
+    orig_passes, orig_sweeps = refine.PASSES, refine.SWEEPS
+    try:
+        refine.PASSES, refine.SWEEPS = 1, 1
+        one = refine.refine(w_bf16, tensors, gram, 4, levels)
+        one_host = refine._refine_host(w_bf16, tensors, gram, 4, levels)
+    finally:
+        refine.PASSES, refine.SWEEPS = orig_passes, orig_sweeps
+    assert one is not None and one_host is not None
+    assert mx.array_equal(one["codes"], one_host["codes"])
+    after_one = _objective(
+        codebook.decode(
+            one["codes"],
+            one["group_scales"],
+            one["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w_bf16,
+        gram_np,
+    )
+    assert after_multi < after_one
+
+
+def test_refine_empty_and_partial_nonfinite_stack():
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(14)
+    empty_w = mx.zeros((0, 32), mx.float32)
+    empty_tensors = {
+        "codes": mx.zeros((0, 4), mx.uint32),
+        "group_scales": mx.zeros((0, 2), mx.uint8),
+        "row_scales": mx.zeros((0,), mx.bfloat16),
+    }
+    assert (
+        refine.refine(empty_w, empty_tensors, mx.eye(32), 4, codebook.DEFAULT.levels(4))
+        is None
+    )
+    w = mx.array((rng.normal(size=(2, 4, 32)) * 0.1).astype(np.float32))
+    w[0, :, :] = mx.array(np.nan, mx.float32)
+    codes = mx.array(rng.integers(0, 16, size=(2, 4, 32)).astype(np.uint32))
+    tensors = {
+        "codes": codebook.pack_codes(codes, 4),
+        "group_scales": mx.array(rng.integers(1, 128, size=(2, 4, 2)).astype(np.uint8)),
+        "row_scales": mx.array(
+            rng.uniform(3.0, 8.0, size=(2, 4)).astype(np.float32)
+        ).astype(mx.bfloat16),
+    }
+    assert refine.refine(w, tensors, mx.eye(32), 4, codebook.DEFAULT.levels(4)) is None
 
 
 def test_refine_handles_3d_and_4d_stacks():
@@ -441,6 +757,8 @@ def test_refine_handles_zero_hessian_and_threads():
             codebook.DEFAULT.levels(4),
         )
 
+    if mx.metal.is_available():
+        refine._kernel.cache_clear()
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda _: call(), range(4)))
     assert all(
