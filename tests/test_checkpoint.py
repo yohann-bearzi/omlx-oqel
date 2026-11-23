@@ -5,6 +5,7 @@ decoded weights compute."""
 
 import json
 import logging
+import math
 from importlib.metadata import version
 
 import mlx.core as mx
@@ -248,3 +249,46 @@ def test_oqel_checkpoint_uses_its_declared_codes_and_scales(checkpoint):
     reader = FORMAT.accept(config["omlx_quant_formats"]["oqel"]["record"])
     assert reader.codes_name == "codes"
     assert reader.tensors == ("group_scales", "row_scales")
+
+
+def test_oq_refines_oqel_layers_and_verifies(checkpoint):
+    """A finished oQeL build refines its format layers and verifies the
+    written checkpoint (the writer-side refinement, not the faces)."""
+    from omlx.oq_verify import verify_written_format_checkpoint
+
+    _, output, config, _ = checkpoint
+    refine = json.loads((output / "oq_imatrix_report.json").read_text())["refine"]
+    assert refine["status"] == "done"
+    layers = refine["format_layers"]
+    assert layers["mode"] == "oqel"
+    assert layers["refined"] == len(_entries(config))
+    assert layers["kept"] == 0
+    assert layers["skipped"] == 0
+    assert math.isfinite(layers["hessian_error_reduction"])
+    assert layers["hessian_error_reduction"] > 0
+    verify_written_format_checkpoint(output, mode="oqel")
+
+
+def test_a_custom_fit_layout_refines_and_verifies(source, tmp_path_factory):
+    """A checkpoint written in a --fit layout refines and verifies too."""
+    from omlx_oqel import OQeLFormat, codebook
+
+    custom = OQeLFormat(codebook.Layout((codebook.Table((-60, -30, 0, 67)),)))
+    output = tmp_path_factory.mktemp("custom") / "tiny-oQ2eL-fit"
+    quantize_oq_streaming(
+        str(source),
+        str(output),
+        2,
+        enhanced=True,
+        quant_format=custom,
+        imatrix_num_samples=4,
+        imatrix_seq_length=16,
+        sensitivity_map_override={0: 0.1, 1: 0.2},
+    )
+    config = json.loads((output / "config.json").read_text())
+    refine = json.loads((output / "oq_imatrix_report.json").read_text())["refine"]
+    assert refine["format_layers"]["mode"] == "oqel"
+    assert refine["format_layers"]["refined"] == len(_entries(config))
+    model, layers = _load(output)
+    assert model is not None
+    assert any(type(layer).__name__ == "FormatLinear" for layer in layers.values())
