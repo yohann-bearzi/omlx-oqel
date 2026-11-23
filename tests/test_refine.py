@@ -768,13 +768,25 @@ def test_refine_handles_zero_hessian_and_threads():
 
 
 def test_oqel_format_refine_runs_and_uses_its_own_levels():
+    from omlx.formats import EncodeContext
+
     from omlx_oqel import refine
     from omlx_oqel.format import FORMAT, OQeLFormat
 
     rng = np.random.default_rng(6)
     for bits in (2, 3, 4):
         w = mx.array((rng.normal(size=(16, 64)) * 0.1).astype(np.float32))
-        enc = FORMAT.encode(w, mx.ones((64,), mx.float32), bits, 64)
+        enc = FORMAT.encode_layer(
+            w,
+            mx.ones((64,), mx.float32),
+            EncodeContext(
+                path="model.layers.0.mlp.gate_proj.weight",
+                is_switch=False,
+                bits=bits,
+                group_size=64,
+                config={},
+            ),
+        )
         gram_np = _gram(rng, 64)
         gram = mx.array(gram_np.astype(np.float32))
         refined = FORMAT.refine(w, enc, gram, bits, 64)
@@ -785,7 +797,17 @@ def test_oqel_format_refine_runs_and_uses_its_own_levels():
         )
     custom = OQeLFormat(codebook.Layout((codebook.Table((-60, -30, 0, 67)),)))
     w = mx.array((rng.normal(size=(16, 32)) * 0.1).astype(np.float32))
-    enc = custom.encode(w, mx.ones((32,), mx.float32), 2, 64)
+    enc = custom.encode_layer(
+        w,
+        mx.ones((32,), mx.float32),
+        EncodeContext(
+            path="model.layers.0.mlp.gate_proj.weight",
+            is_switch=False,
+            bits=2,
+            group_size=64,
+            config={},
+        ),
+    )
     gram_np = _gram(rng, 32)
     gram = mx.array(gram_np.astype(np.float32))
     got = custom.refine(w, enc, gram, 2, 64)
@@ -800,11 +822,23 @@ def test_oqel_format_refine_runs_and_uses_its_own_levels():
 
 
 def test_oqel_format_refine_handles_3d_stack():
+    from omlx.formats import EncodeContext
+
     from omlx_oqel.format import FORMAT
 
     rng = np.random.default_rng(8)
     w3 = mx.array((rng.normal(size=(3, 16, 64)) * 0.1).astype(np.float32))
-    enc3 = FORMAT.encode(w3, mx.ones((64,), mx.float32), 4, 64)
+    enc3 = FORMAT.encode_layer(
+        w3,
+        mx.ones((64,), mx.float32),
+        EncodeContext(
+            path="model.layers.0.mlp.switch_mlp.gate_proj.weight",
+            is_switch=True,
+            bits=4,
+            group_size=64,
+            config={},
+        ),
+    )
     gram3 = np.stack([_gram(rng, 64) for _ in range(3)], axis=0)
     gram3_mx = mx.array(gram3.astype(np.float32))
     refined3 = FORMAT.refine(w3, enc3, gram3_mx, 4, 64)

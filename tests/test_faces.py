@@ -18,7 +18,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from omlx import formats
-from omlx.formats import Dot, Table, testing
+from omlx.formats import Dot, EncodeContext, Table, testing
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
 from support import bits as float_bits
 from support import decoded, face_rows, importance, tensors, weights
@@ -50,6 +50,16 @@ PACKS = [(1, 0), (1, 1), (4, 0), (2, 2), (1, 3), (0, 4), (8, 0)]
 # and of the scales could add up to some 56; the furthest row met is at 1.9
 # (M3 Ultra, K from 32 to 4096).
 ROUNDINGS = 8
+
+
+def _encode(fmt, w, d, bits, group=64):
+    return fmt.encode_layer(
+        w,
+        d,
+        EncodeContext(
+            path="test", is_switch=w.ndim == 3, bits=bits, group_size=group, config={}
+        ),
+    )
 
 
 def _layer(bits, n, k, seed=0, stack=(), powers=False):
@@ -457,7 +467,7 @@ def test_a_format_of_other_4bit_table_has_vpt8_face_of_its_own_levels():
 @pytest.mark.parametrize("bits", BITS)
 def test_rows_of_other_activations_are_the_float32_rows_rounded(bits, k, dtype):
     n = 16
-    kept = FORMAT.encode(weights(k, n, k), importance(bits, k), bits, 64)
+    kept = _encode(FORMAT, weights(k, n, k), importance(bits, k), bits, 64)
     layer = FormatLinear("oqel", bits, 64, k, kept)
     x = np.random.RandomState(bits).standard_normal(k).astype(np.float32)
     x = mx.array(x).astype(dtype)

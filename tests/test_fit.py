@@ -3,11 +3,23 @@
 
 import mlx.core as mx
 import pytest
+from omlx.formats import EncodeContext
 from support import FITTED, SAMPLE, cubic, largest_for, sample, weighted_error
 
 from omlx_oqel import OQeLFormat, codebook, fit
 
 BITS = (2, 3, 4)
+
+
+def _encode(fmt, w, d, bits):
+    return fmt.encode_layer(
+        w,
+        d,
+        EncodeContext(
+            path="fit", is_switch=w.ndim == 3, bits=bits, group_size=64, config={}
+        ),
+    )
+
 
 # The codec study's fit (the weighted Lloyd loop of docs/codec-study.md,
 # section 4, run by the study's reference implementation on an M3 Ultra,
@@ -118,7 +130,7 @@ def test_a_fitted_table_keeps_the_matrices_it_was_fitted_to_better(bits):
         tables = tuple(table if t.bits == bits else t for t in codebook.DEFAULT.tables)
         fmt = OQeLFormat(codebook.Layout(tables=tables))
         return sum(
-            weighted_error(w, fmt.decode(fmt.encode(w, d, bits, 64), bits, 64), d)
+            weighted_error(w, fmt.decode(_encode(fmt, w, d, bits), bits, 64), d)
             for w, d in pairs
         )
 

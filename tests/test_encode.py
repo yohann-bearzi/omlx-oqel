@@ -5,6 +5,7 @@ least importance-weighted error, and ``decode`` gives the weights back."""
 import mlx.core as mx
 import numpy as np
 import pytest
+from omlx.formats import EncodeContext
 from support import (
     SAMPLE,
     importance,
@@ -50,8 +51,40 @@ def _same(a, b):
     )
 
 
+def _encode(fmt, w, d, bits, group=64):
+    return fmt.encode_layer(
+        w,
+        d,
+        EncodeContext(
+            path="model.layers.0.mlp.gate_proj.weight",
+            is_switch=w.ndim == 3,
+            bits=bits,
+            group_size=group,
+            config={},
+        ),
+    )
+
+
 def _decoded(kept, bits):
     return FORMAT.decode(kept, bits, 64)
+
+
+def test_the_format_writes_through_the_only_encode_layer_hook():
+    """Rule 26: oQ calls encode_layer, and the plugin has no encode fallback."""
+    w = weights(1, 8, 64)
+    d = importance(4, 64)
+    ctx = EncodeContext(
+        path="model.layers.0.mlp.gate_proj.weight",
+        is_switch=False,
+        bits=4,
+        group_size=64,
+        config={},
+    )
+    kept = FORMAT.encode_layer(w, d, ctx)
+    assert kept is not None
+    assert set(kept) == {"codes", "group_scales", "row_scales"}
+    assert "encode" not in OQeLFormat.__dict__
+    assert not hasattr(FORMAT, "encode")
 
 
 @pytest.mark.parametrize("bits", BITS)
@@ -59,7 +92,7 @@ def _decoded(kept, bits):
 def test_encode_gives_the_tensors_the_layout_states(name, bits):
     w, d = sample(name)
     *stack, n, k = w.shape
-    kept = FORMAT.encode(w, d, bits, 64)
+    kept = _encode(FORMAT, w, d, bits, 64)
     assert {name: (t.shape, t.dtype) for name, t in kept.items()} == {
         name: ((*stack, *shape), dtype)
         for name, (shape, dtype) in FORMAT.layout(k, n, bits, 64).items()
@@ -70,11 +103,11 @@ def test_encode_gives_the_tensors_the_layout_states(name, bits):
 @pytest.mark.parametrize("name", SAMPLE)
 def test_the_error_is_the_study_s(name, bits):
     w, d = sample(name)
-    fitted = weighted_error(w, _decoded(FORMAT.encode(w, d, bits, 64), bits), d)
+    fitted = weighted_error(w, _decoded(_encode(FORMAT, w, d, bits, 64), bits), d)
     assert fitted == pytest.approx(STUDY[name, bits], rel=0.0001)
     # The importance is what the fit minimizes: without it, the same
     # weights are kept worse where it counts.
-    equal = FORMAT.encode(w, mx.ones(d.shape), bits, 64)
+    equal = _encode(FORMAT, w, mx.ones(d.shape), bits, 64)
     assert fitted < weighted_error(w, _decoded(equal, bits), d)
 
 
@@ -101,7 +134,7 @@ def test_a_group_s_scale_is_the_best_its_window_holds(bits):
     # its sample of Flash-Next's experts.
     assert encoder.WINDOW == {2: (0.3, 2.2), 3: (0.45, 2.5), 4: (0.65, 2.6)}
     w, d = tailed(19, 8, 128), importance(20, 128)
-    kept = FORMAT.encode(w, d, bits, 64)
+    kept = _encode(FORMAT, w, d, bits, 64)
     v = np.array(w, dtype=np.float64)
     dv = np.maximum(np.array(d, dtype=np.float64), 1e-8)
     back = np.array(_decoded(kept, bits), dtype=np.float64)
@@ -118,7 +151,7 @@ def test_a_group_s_scale_is_the_best_its_window_holds(bits):
 def test_more_bits_keep_the_weights_better():
     w, d = weights(3, 32, 256), importance(4, 256)
     errors = [
-        weighted_error(w, _decoded(FORMAT.encode(w, d, bits, 64), bits), d)
+        weighted_error(w, _decoded(_encode(FORMAT, w, d, bits, 64), bits), d)
         for bits in BITS
     ]
     assert errors[0] > 3 * errors[1] > 9 * errors[2] > 0
@@ -127,14 +160,14 @@ def test_more_bits_keep_the_weights_better():
 @pytest.mark.parametrize("bits", BITS)
 def test_a_stack_s_matrices_are_encoded_each_by_itself(bits):
     w, own = weights(5, 4, 8, 96), importance(6, 4, 96)
-    kept = FORMAT.encode(w, own, bits, 64)
+    kept = _encode(FORMAT, w, own, bits, 64)
     for e in range(4):
-        alone = FORMAT.encode(w[e], own[e], bits, 64)
+        alone = _encode(FORMAT, w[e], own[e], bits, 64)
         assert _same(alone, {name: tensor[e] for name, tensor in kept.items()})
     # One importance for all of a stack's matrices.
-    shared = FORMAT.encode(w, own[0], bits, 64)
+    shared = _encode(FORMAT, w, own[0], bits, 64)
     for e in range(4):
-        alone = FORMAT.encode(w[e], own[0], bits, 64)
+        alone = _encode(FORMAT, w[e], own[0], bits, 64)
         assert _same(alone, {name: tensor[e] for name, tensor in shared.items()})
     assert not _same(shared, kept)
 
@@ -144,10 +177,10 @@ def test_a_row_is_encoded_the_same_in_any_launch(bits):
     # One Metal thread per group, 256 to a threadgroup. The reference is a
     # launch of whole threadgroups: 128 rows of 34 groups.
     w, d = weights(17, 128, 544), importance(18, 544)
-    whole = FORMAT.encode(w, d, bits, 64)
+    whole = _encode(FORMAT, w, d, bits, 64)
     # 8 of the rows are 272 groups: a threadgroup, and 16 threads of a
     # second one.
-    some = FORMAT.encode(w[:8], d, bits, 64)
+    some = _encode(FORMAT, w[:8], d, bits, 64)
     assert _same(some, {name: tensor[:8] for name, tensor in whole.items()})
     # Fewer than 8 rows, which the format does not lay out and the encoder
     # takes: MLX binds their row scales as constants, not as a buffer.
@@ -158,8 +191,8 @@ def test_a_row_is_encoded_the_same_in_any_launch(bits):
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_the_source_s_floats_are_read_as_they_are(dtype):
     w, d = weights(7, 16, 128).astype(dtype), importance(8, 128)
-    kept = FORMAT.encode(w, d, 4, 64)
-    assert _same(kept, FORMAT.encode(w.astype(mx.float32), d, 4, 64))
+    kept = _encode(FORMAT, w, d, 4, 64)
+    assert _same(kept, _encode(FORMAT, w.astype(mx.float32), d, 4, 64))
 
 
 def test_the_encoder_makes_no_float32_copy_of_a_matrix():
@@ -173,7 +206,7 @@ def test_the_encoder_makes_no_float32_copy_of_a_matrix():
     mx.synchronize()
     before = mx.get_active_memory()
     mx.reset_peak_memory()
-    mx.eval(FORMAT.encode(w, d, 4, 64))
+    mx.eval(_encode(FORMAT, w, d, 4, 64))
     mx.synchronize()
     assert mx.get_peak_memory() - before < 1.5 * w.nbytes
 
@@ -181,7 +214,7 @@ def test_the_encoder_makes_no_float32_copy_of_a_matrix():
 @pytest.mark.parametrize("bits", BITS)
 def test_a_row_s_scale_leaves_headroom_above_its_largest_weight(bits):
     w, d = weights(9, 32, 256), importance(10, 256)
-    kept = FORMAT.encode(w, d, bits, 64)
+    kept = _encode(FORMAT, w, d, bits, 64)
     top = top_level(bits)
     largest = np.abs(np.array(w)).max(axis=-1)
     # The largest weight on the top level at 1 / 1.5 of the top scale,
@@ -211,7 +244,7 @@ def test_a_format_of_other_tables_encodes_on_its_own_levels():
     # Its codes are read best under its own table, not under the default's.
     other = OQeLFormat(codebook.Layout(tables=(codebook.Table((-60, -30, 0, 67)),)))
     w, d = weights(5, 16, 128), importance(6, 128)
-    kept = other.encode(w, d, 2, 64)
+    kept = _encode(other, w, d, 2, 64)
     own = weighted_error(w, other.decode(kept, 2, 64), d)
     assert own < 0.2 and own < weighted_error(w, FORMAT.decode(kept, 2, 64), d)
 
@@ -223,7 +256,7 @@ def test_the_top_level_is_the_table_s_largest_in_magnitude():
     assert table.levels == (-70.0, -10.0, 0.0, 10.0)
     other = OQeLFormat(codebook.Layout(tables=(table,)))
     w, d = weights(9, 32, 256), importance(10, 256)
-    kept = other.encode(w, d, 2, 64)
+    kept = _encode(other, w, d, 2, 64)
     largest = np.abs(np.array(w)).max(axis=-1)
     row_scales = np.array(kept["row_scales"].astype(mx.float32))
     assert np.allclose(row_scales, 1.5 * largest / (70 * 15.75) * 2**15, rtol=2**-8)
@@ -254,7 +287,7 @@ def test_a_group_whose_largest_weight_is_negative_takes_the_mirrored_table(bits)
     w[:, :16] = group * np.float32(2 * ROW)
     w[:, 16:32] = -w[:, :16]
     w[:, -1] = largest_for(ROW_SCALE, bits)
-    kept = FORMAT.encode(mx.array(w), mx.ones((64,)), bits, 64)
+    kept = _encode(FORMAT, mx.array(w), mx.ones((64,)), bits, 64)
     assert (np.array(kept["row_scales"].astype(mx.float32)) == ROW_SCALE).all()
     scales = np.array(kept["group_scales"])
     assert (scales[:, 0] == two).all() and (scales[:, 1] == two | 0x80).all()
@@ -278,7 +311,7 @@ def test_of_candidates_with_the_same_error_the_first_tried_is_kept(bits):
     w[:, 0], w[:, 1] = a, -a
     w[:, 17], w[:, 30] = -a, a
     w[:, -1] = largest_for(ROW_SCALE, bits)
-    kept = FORMAT.encode(mx.array(w), mx.ones((64,)), bits, 64)
+    kept = _encode(FORMAT, mx.array(w), mx.ones((64,)), bits, 64)
     assert (np.array(kept["row_scales"].astype(mx.float32)) == ROW_SCALE).all()
     scales = np.array(kept["group_scales"])[:, :2]
     assert (scales & 0x7F).all() and not (scales & 0x80).any()
@@ -307,7 +340,7 @@ def test_of_scales_with_the_same_error_the_lower_byte_is_kept():
         14 / 16 * 2**-15,
     )
     w = _row_of([-84 * 11 / 16] * 16)
-    kept = FORMAT.encode(mx.array(w), mx.ones((64,)), 4, 64)
+    kept = _encode(FORMAT, mx.array(w), mx.ones((64,)), 4, 64)
     assert (np.array(kept["group_scales"])[:, 0] == 0x0B).all()
     assert (np.array(codebook.codes(kept["codes"], 4))[:, :16] == 1).all()
     assert np.array_equal(np.array(_decoded(kept, 4))[:, :16], w[:, :16])
@@ -322,7 +355,7 @@ def test_a_weight_halfway_between_two_levels_takes_the_lower():
     w = _row_of([levels[-1], *((levels[1:] + levels[:-1]) / 2)])
     d = np.ones(64, dtype=np.float32)
     d[0] = 1e6
-    kept = FORMAT.encode(mx.array(w), mx.array(d), 4, 64)
+    kept = _encode(FORMAT, mx.array(w), mx.array(d), 4, 64)
     assert (np.array(kept["group_scales"])[:, 0] == 0x10).all()
     codes = np.array(codebook.codes(kept["codes"], 4))
     assert (codes[:, 0] == 15).all()
@@ -334,7 +367,7 @@ def test_zeros_are_kept_as_zeros(bits):
     w = np.array(weights(12, 8, 64))
     w[2] = 0.0
     w[5, 16:32] = 0.0
-    kept = FORMAT.encode(mx.array(w), importance(13, 64), bits, 64)
+    kept = _encode(FORMAT, mx.array(w), importance(13, 64), bits, 64)
     decoded = np.array(_decoded(kept, bits))
     assert np.isfinite(decoded).all()
     assert not decoded[2].any() and not decoded[5, 16:32].any()
@@ -354,7 +387,7 @@ def test_a_group_far_below_its_row_s_largest_weight(bits):
     signs = rng.choice([-1.0, 1.0], (8, 16))
     w[:, 16:32] = 20 * rng.uniform(0.5, 1.0, (8, 16)) * signs
     w[:, 32:48] *= 1e-6
-    kept = FORMAT.encode(mx.array(w), mx.ones((64,)), bits, 64)
+    kept = _encode(FORMAT, mx.array(w), mx.ones((64,)), bits, 64)
     scales = np.array(kept["group_scales"])
     codes = np.array(codebook.codes(kept["codes"], bits))
     decoded = np.array(_decoded(kept, bits))
@@ -378,7 +411,7 @@ def test_a_scale_in_the_top_tenth_of_a_group_s_window_is_tried():
     w = np.zeros((8, 64), dtype=np.float32)
     w[:, :16] = 28 * 2 * ROW
     w[:, -1] = largest_for(ROW_SCALE, 4, other)
-    kept = other.encode(mx.array(w), mx.ones((64,)), 4, 64)
+    kept = _encode(other, mx.array(w), mx.ones((64,)), 4, 64)
     assert (
         np.array(kept["group_scales"])[:, 0] == codebook.MAGNITUDES.index(2.0**-14) + 1
     ).all()
@@ -394,7 +427,7 @@ def test_a_group_whose_window_lies_below_every_scale_takes_the_smallest(bits):
     w = np.zeros((8, 64), dtype=np.float32)
     w[:, :16] = codebook.MAGNITUDES[0] * top * ROW_SCALE / 3 * np.linspace(1.0, 0.5, 16)
     w[:, -1] = largest_for(ROW_SCALE, bits)
-    kept = FORMAT.encode(mx.array(w), mx.ones((64,)), bits, 64)
+    kept = _encode(FORMAT, mx.array(w), mx.ones((64,)), bits, 64)
     assert (np.array(kept["group_scales"])[:, 0] & 0x7F == 1).all()
 
 
@@ -402,8 +435,8 @@ def test_a_group_whose_window_lies_below_every_scale_takes_the_smallest(bits):
 def test_an_input_that_never_fired_still_gets_a_code(bits):
     # oQe measures no importance for an input the calibration never fired.
     w, ones = weights(14, 8, 64), mx.ones((64,))
-    unfired = _decoded(FORMAT.encode(w, mx.zeros((64,)), bits, 64), bits)
-    equal = _decoded(FORMAT.encode(w, ones, bits, 64), bits)
+    unfired = _decoded(_encode(FORMAT, w, mx.zeros((64,)), bits, 64), bits)
+    equal = _decoded(_encode(FORMAT, w, ones, bits, 64), bits)
     # Every input then counts the same, as with an importance of ones.
     assert weighted_error(w, unfired, ones) == pytest.approx(
         weighted_error(w, equal, ones), rel=1e-3
@@ -412,9 +445,9 @@ def test_an_input_that_never_fired_still_gets_a_code(bits):
 
 def test_encode_is_a_function_of_its_matrix():
     w, d = weights(15, 16, 128), importance(16, 128)
-    assert _same(FORMAT.encode(w, d, 3, 64), FORMAT.encode(w, d, 3, 64))
+    assert _same(_encode(FORMAT, w, d, 3, 64), _encode(FORMAT, w, d, 3, 64))
     # oQ's group size is not the format's.
-    assert _same(FORMAT.encode(w, d, 3, 64), FORMAT.encode(w, d, 3, 128))
+    assert _same(_encode(FORMAT, w, d, 3, 64), _encode(FORMAT, w, d, 3, 128))
 
 
 @pytest.mark.parametrize(
@@ -454,19 +487,26 @@ def test_the_encoder_s_metal_states_that_a_group_s_codes_are_whole_bytes(
 
 @pytest.mark.parametrize("bits", [1, 5, 6, 8])
 def test_other_bits_are_left_to_oq(bits):
-    assert FORMAT.encode(weights(0, 8, 64), mx.ones((64,)), bits, 64) is None
+    assert _encode(FORMAT, weights(0, 8, 64), mx.ones((64,)), bits, 64) is None
 
 
 def test_a_k_that_is_not_whole_words_of_codes_is_left_to_oq():
-    assert FORMAT.encode(weights(0, 8, 48), mx.ones((48,)), 4, 64) is None
-    assert FORMAT.encode(weights(0, 2, 8, 80), mx.ones((2, 80)), 4, 64) is None
+    assert _encode(FORMAT, weights(0, 8, 48), mx.ones((48,)), 4, 64) is None
+    assert _encode(FORMAT, weights(0, 2, 8, 80), mx.ones((2, 80)), 4, 64) is None
 
 
 def test_an_empty_matrix_or_stack_is_left_to_oq():
-    assert FORMAT.encode(mx.zeros((0, 64)), mx.ones((64,)), 4, 64) is None
-    assert FORMAT.encode(mx.zeros((3, 0, 64)), mx.ones((3, 64)), 4, 64) is None
+    assert _encode(FORMAT, mx.zeros((0, 64)), mx.ones((64,)), 4, 64) is None
+    assert _encode(FORMAT, mx.zeros((3, 0, 64)), mx.ones((3, 64)), 4, 64) is None
+    assert _encode(FORMAT, mx.zeros((0, 8, 64)), mx.ones((0, 64)), 4, 64) is None
+    assert _encode(FORMAT, mx.zeros((0, 8, 64)), mx.ones((64,)), 4, 64) is None
+
+
+def test_a_non_matrix_tensor_is_left_to_oq():
+    assert _encode(FORMAT, mx.ones((64,)), mx.ones((64,)), 4, 64) is None
+    assert _encode(FORMAT, mx.array(1.0), mx.ones((1,)), 4, 64) is None
 
 
 def test_an_n_that_is_not_whole_tiles_of_8_outputs_is_left_to_oq():
-    assert FORMAT.encode(weights(0, 12, 64), mx.ones((64,)), 4, 64) is None
-    assert FORMAT.encode(weights(0, 2, 4, 64), mx.ones((2, 64)), 4, 64) is None
+    assert _encode(FORMAT, weights(0, 12, 64), mx.ones((64,)), 4, 64) is None
+    assert _encode(FORMAT, weights(0, 2, 4, 64), mx.ones((2, 64)), 4, 64) is None

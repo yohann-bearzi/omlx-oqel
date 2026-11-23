@@ -2,7 +2,7 @@
 """The oQeL quant format, as oMLX's format contract asks for one."""
 
 import mlx.core as mx
-from omlx.formats import QuantFormat
+from omlx.formats import EncodeContext, QuantFormat
 
 from . import codebook, encoder, face, refine
 
@@ -58,10 +58,15 @@ class OQeLFormat(QuantFormat):
             "row_scales": ((n,), mx.bfloat16),
         }
 
-    def encode(self, w, importance, bits, group_size):
+    def encode_layer(self, w, importance, context: EncodeContext):
         """The matrices that ``layout`` lays out, fitted with oQe's
         importance; None for the others, which oQ then writes itself."""
-        if self.layout(w.shape[-1], w.shape[-2], bits, group_size) is None:
+        bits, group_size = context.bits, context.group_size
+        if (
+            w.ndim < 2
+            or w.size == 0
+            or self.layout(w.shape[-1], w.shape[-2], bits, group_size) is None
+        ):
             return None
         return encoder.encode(w, importance, bits, self.spec.levels(bits))
 

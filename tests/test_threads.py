@@ -15,6 +15,7 @@ import threading
 import mlx.core as mx
 import numpy as np
 import pytest
+from omlx.formats import EncodeContext
 from omlx.formats.linear import FormatLinear
 from support import face_rows, tensors
 
@@ -22,6 +23,16 @@ from omlx_oqel import FORMAT, encoder, face
 
 BITS = (2, 3, 4)
 THREADS = 4
+
+
+def _encode(fmt, w, d, bits, group=64):
+    return fmt.encode_layer(
+        w,
+        d,
+        EncodeContext(
+            path="test", is_switch=w.ndim == 3, bits=bits, group_size=group, config={}
+        ),
+    )
 
 
 def _together(work):
@@ -73,7 +84,7 @@ def test_threads_encode_the_same_tensors(bits):
 
     def encode(i):
         # Each thread builds its own arrays, on its own stream.
-        kept = FORMAT.encode(mx.array(w), mx.array(d), bits, 64)
+        kept = _encode(FORMAT, mx.array(w), mx.array(d), bits, 64)
         return {
             name: np.array(
                 tensor.view(mx.uint16) if tensor.dtype == mx.bfloat16 else tensor

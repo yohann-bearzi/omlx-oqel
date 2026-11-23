@@ -33,7 +33,7 @@ import time
 import mlx.core as mx
 import mlx.nn as nn
 from omlx import formats
-from omlx.formats import testing
+from omlx.formats import EncodeContext, testing
 from omlx.formats.linear import FormatLinear
 
 from omlx_oqel import FORMAT
@@ -132,7 +132,13 @@ def main(argv=None) -> None:
         for bits in BITS:
             affine = dense.to_quantized(group_size=64, bits=bits)
             twin = dense.to_quantized(group_size=64, bits=bits)
-            kept = FORMAT.encode(dense.weight, mx.ones((k,)), bits, 64)
+            kept = FORMAT.encode_layer(
+                dense.weight,
+                mx.ones((k,)),
+                EncodeContext(
+                    path="bench", is_switch=False, bits=bits, group_size=64, config={}
+                ),
+            )
             ours = FormatLinear("oqel", bits, 64, k, kept)
             copy = FormatLinear("oqel", bits, 64, k, kept)
             mx.eval(x, affine.parameters(), twin.parameters(), ours.parameters())

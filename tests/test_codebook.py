@@ -220,7 +220,9 @@ def test_a_weight_is_its_level_times_the_product_of_its_scales(bits):
         np.array(codebook.codes(kept["codes"], bits))
     ]
     group = np.repeat(
-        np.array(codebook.SCALES, dtype=np.float32)[np.array(kept["group_scales"])], 16, -1
+        np.array(codebook.SCALES, dtype=np.float32)[np.array(kept["group_scales"])],
+        16,
+        -1,
     )
     row = np.array(kept["row_scales"].astype(mx.float32))[:, None]
     decoded = np.array(FORMAT.decode(kept, bits, 64))
