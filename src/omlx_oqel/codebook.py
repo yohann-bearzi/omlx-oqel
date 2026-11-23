@@ -213,6 +213,34 @@ def codes(weight: mx.array, bits: int) -> mx.array:
     return ((low | (high << 8)) >> (offset % 8)) & ((1 << bits) - 1)
 
 
+def pack_codes(codes: mx.array, bits: int) -> mx.array:
+    """The little-endian uint32 bitstream of (..., k) uint32 codes.
+
+    The inverse of :func:`codes`; ``k`` is a positive multiple of 32 (so
+    ``k * bits`` is a whole number of 32-bit words for every width), matching
+    the encoder's byte stream (the codes of a group are packed in order, low
+    bits first)."""
+    if bits not in (2, 3, 4):
+        raise ValueError(f"pack_codes: {bits} bits has no packing")
+    k = int(codes.shape[-1])
+    if k <= 0 or k % 32:
+        raise ValueError(f"pack_codes: {k} codes of {bits} bits are not whole words")
+    if codes.size == 0:
+        return mx.zeros((*codes.shape[:-1], k * bits // 32), dtype=mx.uint32)
+    stream = k * bits // 8
+    out = mx.zeros((*codes.shape[:-1], stream), dtype=mx.uint32)
+    offset = mx.arange(k, dtype=mx.uint32) * bits
+    byte = offset // 8
+    shift = offset % 8
+    out = out.at[..., byte].add((codes << shift) & 0xFF)
+    if bits == 3:
+        carry = shift + bits > 8
+        high = mx.where(carry, codes >> (8 - shift), mx.zeros_like(codes))
+        target = mx.where(carry, byte + mx.array(1, mx.uint32), mx.zeros_like(byte))
+        out = out.at[..., target].add(high)
+    return out.astype(mx.uint8).view(mx.uint32)
+
+
 def decode(
     weight: mx.array,
     scales: mx.array,

@@ -1,0 +1,449 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The refinement's code packing and its Hessian coordinate descent."""
+
+from __future__ import annotations
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from omlx_oqel import codebook
+
+
+def _gram(rng, k):
+    a = rng.normal(size=(k, k))
+    g = a.T @ a
+    return g + 3 * np.diag(np.diag(g))
+
+
+def _build(rng, w, bits):
+    n, k = w.shape
+    codes = mx.array(rng.integers(0, 1 << bits, size=(n, k)).astype(np.uint32))
+    return {
+        "codes": codebook.pack_codes(codes, bits),
+        "group_scales": mx.array(
+            rng.integers(1, 128, size=(n, k // 16)).astype(np.uint8)
+        ),
+        "row_scales": mx.array(
+            rng.uniform(3.0, 8.0, size=(n,)).astype(np.float32)
+        ).astype(mx.bfloat16),
+    }
+
+
+def _objective(decode, w, h):
+    d = np.asarray(decode.astype(mx.float32), dtype=np.float64) - np.asarray(
+        w.astype(mx.float32), dtype=np.float64
+    )
+    return float(np.sum((d @ np.asarray(h, dtype=np.float64)) * d))
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+@pytest.mark.parametrize("k", [32, 64, 96, 640])
+def test_pack_codes_inverts_codes_and_matches_encoder(bits, k):
+    rng = np.random.default_rng(0)
+    codes = mx.array(rng.integers(0, 1 << bits, size=(16, k)).astype(np.uint32))
+    packed = codebook.pack_codes(codes, bits)
+    assert packed.dtype == mx.uint32
+    assert packed.shape == (16, k * bits // 32)
+    assert mx.array_equal(codebook.codes(packed, bits), codes)
+    from omlx_oqel import encoder
+
+    enc = encoder.encode(
+        mx.array((rng.normal(size=(16, k)) * 0.05).astype(np.float32)),
+        mx.ones((k,), mx.float32),
+        bits,
+        codebook.DEFAULT.levels(bits),
+    )
+    assert mx.array_equal(
+        codebook.pack_codes(codebook.codes(enc["codes"], bits), bits), enc["codes"]
+    )
+
+
+def test_runtime_dependencies_include_numpy():
+    import tomllib
+    from pathlib import Path
+
+    data = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
+    )
+    assert any(dep.startswith("numpy") for dep in data["project"]["dependencies"])
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_pack_codes_no_out_of_bounds_stream_write(bits):
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import mlx.core as mx\n"
+        "from omlx_oqel import codebook\n"
+        f"out = codebook.pack_codes(mx.zeros((16, 32), mx.uint32), {bits})\n"
+        "mx.eval(out)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "MTL_SHADER_VALIDATION": "1"},
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_pack_codes_round_trips_a_stack_and_an_odd_width(bits):
+    rng = np.random.default_rng(1)
+    codes = mx.array(rng.integers(0, 1 << bits, size=(3, 16, 96)).astype(np.uint32))
+    packed = codebook.pack_codes(codes, bits)
+    assert packed.shape == (3, 16, 96 * bits // 32)
+    assert mx.array_equal(codebook.codes(packed, bits), codes)
+
+
+def test_pack_codes_rejects_bad_bits_and_unaligned_width():
+    for shape, bits in (((32,), 1), ((32,), 5)):
+        with pytest.raises(ValueError, match="has no packing"):
+            codebook.pack_codes(mx.zeros(shape, mx.uint32), bits)
+    for shape, bits in (((16,), 4), ((48,), 3), ((16, 0), 4), ((0,), 3)):
+        with pytest.raises(ValueError, match="not whole words"):
+            codebook.pack_codes(mx.zeros(shape, mx.uint32), bits)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_pack_codes_handles_empty_leading_dims(bits):
+    for lead in ((0,), (2, 0)):
+        empty = mx.zeros((*lead, 32), mx.uint32)
+        packed = codebook.pack_codes(empty, bits)
+        assert packed.dtype == mx.uint32
+        assert packed.shape == (*lead, bits)
+        assert codebook.codes(packed, bits).shape == (*lead, 32)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_refine_lowers_hessian_error_across_widths(bits):
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(0)
+    n, k = 16, 64
+    w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+    tensors = _build(rng, np.asarray(w), bits)
+    gram = _gram(rng, k)
+    before = _objective(
+        codebook.decode(
+            tensors["codes"],
+            tensors["group_scales"],
+            tensors["row_scales"],
+            bits,
+            codebook.DEFAULT,
+        ),
+        w,
+        gram,
+    )
+    refined = refine.refine(
+        w,
+        tensors,
+        mx.array(gram.astype(np.float32)),
+        bits,
+        codebook.DEFAULT.levels(bits),
+    )
+    assert refined is not None
+    after = _objective(
+        codebook.decode(
+            refined["codes"],
+            refined["group_scales"],
+            refined["row_scales"],
+            bits,
+            codebook.DEFAULT,
+        ),
+        w,
+        gram,
+    )
+    assert after < before
+    q = np.asarray(codebook.codes(refined["codes"], bits))
+    interior = (q > 0) & (q < (1 << bits) - 1)
+    assert int(np.sum(interior)) > q.size // 4
+    assert refined["codes"].shape == tensors["codes"].shape
+    assert refined["codes"].dtype == mx.uint32
+    assert mx.array_equal(refined["group_scales"], tensors["group_scales"])
+    assert mx.array_equal(refined["row_scales"], tensors["row_scales"])
+
+
+def test_refine_is_scale_invariant():
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(2)
+    n, k = 8, 32
+    w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+    tensors = _build(rng, np.asarray(w), 4)
+    assert tensors["row_scales"].dtype == mx.bfloat16
+    gram = _gram(rng, k)
+    small = dict(tensors)
+    small["row_scales"] = (
+        tensors["row_scales"].astype(mx.float32) * (2.0**-20)
+    ).astype(mx.bfloat16)
+    big = refine.refine(
+        w,
+        tensors,
+        mx.array(gram.astype(np.float32)),
+        4,
+        codebook.DEFAULT.levels(4),
+    )
+    tiny = refine.refine(
+        (w.astype(mx.float32) * (2.0**-20)).astype(mx.float32),
+        small,
+        mx.array(gram.astype(np.float32)),
+        4,
+        codebook.DEFAULT.levels(4),
+    )
+    assert big is not None and tiny is not None
+    assert mx.array_equal(big["codes"], tiny["codes"])
+
+
+def test_refine_skips_nonpositive_hessian_diagonal():
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(3)
+    n, k = 4, 32
+    w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+    tensors = _build(rng, np.asarray(w), 4)
+    gram = np.eye(k, dtype=np.float32)
+    gram[0, 0] = -1.0
+    gram[1, 1] = 0.0
+    refined = refine.refine(w, tensors, mx.array(gram), 4, codebook.DEFAULT.levels(4))
+    assert refined is not None
+    old_codes = codebook.codes(tensors["codes"], 4)
+    new_codes = codebook.codes(refined["codes"], 4)
+    assert mx.array_equal(old_codes[:, :2], new_codes[:, :2])
+
+
+def test_refine_oriented_and_zero_scales():
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(5)
+    n, k = 8, 64
+    w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+    tensors = _build(rng, np.asarray(w), 4)
+    scales = np.asarray(tensors["group_scales"]).copy()
+    scales |= 0x80
+    scales[0, 1] = 0
+    tensors["group_scales"] = mx.array(scales)
+    gram = _gram(rng, k)
+    refined = refine.refine(
+        w,
+        tensors,
+        mx.array(gram.astype(np.float32)),
+        4,
+        codebook.DEFAULT.levels(4),
+    )
+    assert refined is not None
+    zero_codes = codebook.codes(tensors["codes"], 4)[0, 16:32]
+    zero_new = codebook.codes(refined["codes"], 4)[0, 16:32]
+    assert mx.array_equal(zero_codes, zero_new)
+    before = _objective(
+        codebook.decode(
+            tensors["codes"],
+            tensors["group_scales"],
+            tensors["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w,
+        gram,
+    )
+    after = _objective(
+        codebook.decode(
+            refined["codes"],
+            refined["group_scales"],
+            refined["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w,
+        gram,
+    )
+    assert after < before
+
+
+def test_refine_nonfinite_returns_none():
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(4)
+    n, k = 4, 32
+    tensors = _build(rng, np.zeros((n, k)), 4)
+    w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+    assert (
+        refine.refine(w, tensors, mx.eye(k), 4, codebook.DEFAULT.levels(4)) is not None
+    )
+    w_nan = mx.array(w)
+    w_nan[0, 0] = mx.array(np.nan, mx.float32)
+    assert (
+        refine.refine(w_nan, tensors, mx.eye(k), 4, codebook.DEFAULT.levels(4)) is None
+    )
+    w_inf = mx.array(w)
+    w_inf[0, :] = mx.array(np.inf, mx.float32)
+    pos_h = mx.array((np.eye(k) + 1e-3).astype(np.float32))
+    assert refine.refine(w_inf, tensors, pos_h, 4, codebook.DEFAULT.levels(4)) is None
+    original = refine._nearest
+    try:
+        refine._nearest = lambda table, want: len(table) - 1 if want < 0 else 0
+        assert (
+            refine.refine(w, tensors, mx.eye(k), 4, codebook.DEFAULT.levels(4)) is None
+        )
+    finally:
+        refine._nearest = original
+
+
+def test_refine_handles_3d_and_4d_stacks():
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(7)
+    levels4 = codebook.DEFAULT.levels(4)
+    w3 = mx.array((rng.normal(size=(3, 16, 64)) * 0.1).astype(np.float32))
+    codes3 = mx.array(rng.integers(0, 16, size=(3, 16, 64)).astype(np.uint32))
+    tensors3 = {
+        "codes": codebook.pack_codes(codes3, 4),
+        "group_scales": mx.array(
+            rng.integers(1, 128, size=(3, 16, 4)).astype(np.uint8)
+        ),
+        "row_scales": mx.array(
+            rng.uniform(3.0, 8.0, size=(3, 16)).astype(np.float32)
+        ).astype(mx.bfloat16),
+    }
+    gram3 = np.stack([_gram(rng, 64) for _ in range(3)], axis=0)
+    gram3_mx = mx.array(gram3.astype(np.float32))
+    refined3 = refine.refine(w3, tensors3, gram3_mx, 4, levels4)
+    assert refined3 is not None
+    assert refined3["codes"].shape == tensors3["codes"].shape
+    for e in range(3):
+        t_e = {name: val[e] for name, val in tensors3.items()}
+        r_e = {name: val[e] for name, val in refined3.items()}
+        before_e = _objective(
+            codebook.decode(
+                t_e["codes"],
+                t_e["group_scales"],
+                t_e["row_scales"],
+                4,
+                codebook.DEFAULT,
+            ),
+            w3[e],
+            gram3[e],
+        )
+        after_e = _objective(
+            codebook.decode(
+                r_e["codes"],
+                r_e["group_scales"],
+                r_e["row_scales"],
+                4,
+                codebook.DEFAULT,
+            ),
+            w3[e],
+            gram3[e],
+        )
+        assert after_e < before_e
+        single_e = refine.refine(w3[e], t_e, gram3_mx[e], 4, levels4)
+        assert single_e is not None
+        assert mx.array_equal(refined3["codes"][e], single_e["codes"])
+
+    w4 = mx.array((rng.normal(size=(2, 2, 8, 32)) * 0.1).astype(np.float32))
+    codes4 = mx.array(rng.integers(0, 16, size=(2, 2, 8, 32)).astype(np.uint32))
+    tensors4 = {
+        "codes": codebook.pack_codes(codes4, 4),
+        "group_scales": mx.array(
+            rng.integers(1, 128, size=(2, 2, 8, 2)).astype(np.uint8)
+        ),
+        "row_scales": mx.array(
+            rng.uniform(3.0, 8.0, size=(2, 2, 8)).astype(np.float32)
+        ).astype(mx.bfloat16),
+    }
+    gram2d = _gram(rng, 32)
+    refined4_shared = refine.refine(
+        w4, tensors4, mx.array(gram2d.astype(np.float32)), 4, levels4
+    )
+    assert refined4_shared is not None
+    assert refined4_shared["codes"].shape == tensors4["codes"].shape
+    before_shared = _objective(
+        codebook.decode(
+            tensors4["codes"],
+            tensors4["group_scales"],
+            tensors4["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w4,
+        gram2d,
+    )
+    after_shared = _objective(
+        codebook.decode(
+            refined4_shared["codes"],
+            refined4_shared["group_scales"],
+            refined4_shared["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w4,
+        gram2d,
+    )
+    assert after_shared < before_shared
+
+    gram4 = np.stack([_gram(rng, 32) for _ in range(4)], axis=0).reshape(2, 2, 32, 32)
+    gram4_mx = mx.array(gram4.astype(np.float32))
+    refined4 = refine.refine(w4, tensors4, gram4_mx, 4, levels4)
+    assert refined4 is not None
+    assert refined4["codes"].shape == tensors4["codes"].shape
+    before4 = _objective(
+        codebook.decode(
+            tensors4["codes"],
+            tensors4["group_scales"],
+            tensors4["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w4,
+        gram4,
+    )
+    after4 = _objective(
+        codebook.decode(
+            refined4["codes"],
+            refined4["group_scales"],
+            refined4["row_scales"],
+            4,
+            codebook.DEFAULT,
+        ),
+        w4,
+        gram4,
+    )
+    assert after4 < before4
+    for i in range(2):
+        for j in range(2):
+            t_ij = {name: val[i, j] for name, val in tensors4.items()}
+            single_ij = refine.refine(w4[i, j], t_ij, gram4_mx[i, j], 4, levels4)
+            assert single_ij is not None
+            assert mx.array_equal(refined4["codes"][i, j], single_ij["codes"])
+
+
+def test_refine_handles_zero_hessian_and_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omlx_oqel import refine
+
+    rng = np.random.default_rng(1)
+    n, k = 8, 32
+    w = mx.array((rng.normal(size=(n, k)) * 0.1).astype(np.float32))
+    tensors = _build(rng, np.asarray(w), 4)
+    zero = mx.zeros((k, k), mx.float32)
+    assert refine.refine(w, tensors, zero, 4, codebook.DEFAULT.levels(4)) is None
+
+    def call():
+        return refine.refine(
+            w,
+            tensors,
+            (mx.eye(k) * 4).astype(mx.float32),
+            4,
+            codebook.DEFAULT.levels(4),
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: call(), range(4)))
+    assert all(
+        result is not None and mx.array_equal(result["codes"], results[0]["codes"])
+        for result in results
+    )

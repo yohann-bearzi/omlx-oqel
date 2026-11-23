@@ -19,7 +19,7 @@ classifiers = [
 ]
 # oMLX itself is not listed: the plugin is installed into an oMLX environment,
 # and the oMLX that has quant-format plugins is a branch, not a release.
-dependencies = ["mlx>=0.32.4"]
+dependencies = ["mlx>=0.32.4", "numpy>=1.26"]
 
 [project.optional-dependencies]
 test = ["pytest", "numpy"]
