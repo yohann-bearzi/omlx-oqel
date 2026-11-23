@@ -447,3 +447,84 @@ def test_refine_handles_zero_hessian_and_threads():
         result is not None and mx.array_equal(result["codes"], results[0]["codes"])
         for result in results
     )
+
+
+def test_oqel_format_refine_runs_and_uses_its_own_levels():
+    from omlx_oqel import refine
+    from omlx_oqel.format import FORMAT, OQeLFormat
+
+    rng = np.random.default_rng(6)
+    for bits in (2, 3, 4):
+        w = mx.array((rng.normal(size=(16, 64)) * 0.1).astype(np.float32))
+        enc = FORMAT.encode(w, mx.ones((64,), mx.float32), bits, 64)
+        gram_np = _gram(rng, 64)
+        gram = mx.array(gram_np.astype(np.float32))
+        refined = FORMAT.refine(w, enc, gram, bits, 64)
+        assert refined is not None
+        assert refined["codes"].shape == enc["codes"].shape
+        assert _objective(FORMAT.decode(refined, bits, 64), w, gram_np) < _objective(
+            FORMAT.decode(enc, bits, 64), w, gram_np
+        )
+    custom = OQeLFormat(codebook.Layout((codebook.Table((-60, -30, 0, 67)),)))
+    w = mx.array((rng.normal(size=(16, 32)) * 0.1).astype(np.float32))
+    enc = custom.encode(w, mx.ones((32,), mx.float32), 2, 64)
+    gram_np = _gram(rng, 32)
+    gram = mx.array(gram_np.astype(np.float32))
+    got = custom.refine(w, enc, gram, 2, 64)
+    want = refine.refine(w, enc, gram, 2, custom.spec.levels(2))
+    default_ref = refine.refine(w, enc, gram, 2, codebook.DEFAULT.levels(2))
+    assert got is not None and want is not None and default_ref is not None
+    assert _objective(custom.decode(got, 2, 64), w, gram_np) < _objective(
+        custom.decode(enc, 2, 64), w, gram_np
+    )
+    assert mx.array_equal(got["codes"], want["codes"])
+    assert not mx.array_equal(got["codes"], default_ref["codes"])
+
+
+def test_oqel_format_refine_handles_3d_stack():
+    from omlx_oqel.format import FORMAT
+
+    rng = np.random.default_rng(8)
+    w3 = mx.array((rng.normal(size=(3, 16, 64)) * 0.1).astype(np.float32))
+    enc3 = FORMAT.encode(w3, mx.ones((64,), mx.float32), 4, 64)
+    gram3 = np.stack([_gram(rng, 64) for _ in range(3)], axis=0)
+    gram3_mx = mx.array(gram3.astype(np.float32))
+    refined3 = FORMAT.refine(w3, enc3, gram3_mx, 4, 64)
+    assert refined3 is not None
+    assert refined3["codes"].shape == enc3["codes"].shape
+    for e in range(3):
+        enc_e = {name: val[e] for name, val in enc3.items()}
+        ref_e = {name: val[e] for name, val in refined3.items()}
+        assert _objective(FORMAT.decode(ref_e, 4, 64), w3[e], gram3[e]) < _objective(
+            FORMAT.decode(enc_e, 4, 64), w3[e], gram3[e]
+        )
+        single_e = FORMAT.refine(w3[e], enc_e, gram3_mx[e], 4, 64)
+        assert single_e is not None
+        assert mx.array_equal(refined3["codes"][e], single_e["codes"])
+
+
+def test_oqel_format_can_refine_and_declines_unsupported():
+    from omlx_oqel.format import FORMAT, OQeLFormat
+
+    for bits in (2, 3, 4):
+        assert FORMAT.can_refine(64, 16, bits, 64) is True
+        assert FORMAT.can_refine(48, 16, bits, 64) is False
+        assert FORMAT.can_refine(0, 16, bits, 64) is False
+        assert FORMAT.can_refine(64, 12, bits, 64) is False
+        assert FORMAT.can_refine(64, 0, bits, 64) is False
+    for bits in (5, 6, 8):
+        assert FORMAT.can_refine(64, 16, bits, 64) is False
+    custom = OQeLFormat(codebook.Layout((codebook.Table((-60, -30, 0, 67)),)))
+    assert custom.can_refine(64, 16, 2, 64) is True
+    assert custom.can_refine(64, 16, 4, 64) is False
+    w = mx.zeros((16, 64), mx.float32)
+    tensors = {
+        "codes": mx.zeros((16, 16), mx.uint32),
+        "group_scales": mx.ones((16, 4), mx.uint8),
+        "row_scales": mx.ones((16,), mx.bfloat16),
+    }
+    assert FORMAT.refine(w, tensors, mx.eye(64), 5, 64) is None
+    assert (
+        FORMAT.refine(mx.zeros((12, 64), mx.float32), tensors, mx.eye(64), 4, 64)
+        is None
+    )

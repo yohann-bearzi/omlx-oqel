@@ -4,7 +4,7 @@
 import mlx.core as mx
 from omlx.formats import QuantFormat
 
-from . import codebook, encoder, face
+from . import codebook, encoder, face, refine
 
 
 class OQeLFormat(QuantFormat):
@@ -32,6 +32,17 @@ class OQeLFormat(QuantFormat):
         the layout the record holds. A ValueError, in words, for a record
         this package cannot read."""
         return OQeLFormat(codebook.Layout.read(record))
+
+    def can_refine(self, k, n, bits, group_size) -> bool:
+        """A matrix this layout runs can have its codes refined."""
+        return self.layout(k, n, bits, group_size) is not None
+
+    def refine(self, w, tensors, hessian, bits, group_size):
+        """The tensors with codes refined against the shrunk Gram, or None
+        where this layout does not run the matrix."""
+        if self.layout(int(w.shape[-1]), int(w.shape[-2]), bits, group_size) is None:
+            return None
+        return refine.refine(w, tensors, hessian, bits, self._spec.levels(bits))
 
     def layout(self, k, n, bits, group_size):
         """Codes of 2, 3 or 4 bits in whole 32-bit words per row, for an N
