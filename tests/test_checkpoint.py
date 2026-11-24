@@ -4,7 +4,6 @@ oMLX's loader builds format layers from it, and the model computes what the
 decoded weights compute."""
 
 import json
-import logging
 import math
 from importlib.metadata import version
 
@@ -14,11 +13,22 @@ import mlx_lm.utils
 import numpy as np
 import pytest
 from mlx_lm.models.switch_layers import SwitchLinear
+from omlx.formats import testing
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
 from omlx.oq import quantize_oq_streaming
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
+from support import (
+    LINEAR_DOT_PROOFS,
+    LINEAR_TILE_PROOFS,
+    SWITCH_DOT_PROOFS,
+    assert_c2,
+    assert_no_proof_ran,
+    assert_proof_ran,
+    decoded,
+    face_rows,
+    weighted_error,
+)
 from support import bits as float_bits
-from support import decoded, face_rows, weighted_error
 
 from omlx_oqel import FORMAT
 
@@ -161,8 +171,7 @@ def test_omlx_loads_the_checkpoint_as_format_layers(checkpoint):
         assert FORMAT.dot(layer, layer.input_dims, layer.output_dims) is not None
 
 
-def test_the_loaded_layers_run_their_rows_through_the_faces(checkpoint, caplog):
-    caplog.set_level(logging.WARNING, logger="omlx.formats.linear")
+def test_the_loaded_layers_run_their_rows_through_the_faces(checkpoint, kernel_proofs):
     _, output, _, _ = checkpoint
     _, layers = _load(output)
     rng = np.random.RandomState(0)
@@ -176,7 +185,20 @@ def test_the_loaded_layers_run_their_rows_through_the_faces(checkpoint, caplog):
         else:
             y, want = layer(x[None])[0], face_rows(layer, x)
         assert mx.array_equal(float_bits(y), float_bits(want))
-    assert not [r for r in caplog.records if r.name == "omlx.formats.linear"]
+    assert_proof_ran(
+        kernel_proofs,
+        LINEAR_DOT_PROOFS,
+        face_prefix="oqel_",
+        label="loaded FormatLinear single-row",
+        executed=True,
+    )
+    assert_proof_ran(
+        kernel_proofs,
+        SWITCH_DOT_PROOFS,
+        face_prefix="oqel_",
+        label="loaded FormatSwitchLinear single-row",
+        executed=True,
+    )
 
 
 def _calls(monkeypatch):
@@ -194,28 +216,79 @@ def _calls(monkeypatch):
     return calls
 
 
-def test_a_forward_pass_is_the_decoded_weights(checkpoint, caplog, monkeypatch):
-    caplog.set_level(logging.WARNING, logger="omlx.formats.linear")
+def test_a_forward_pass_is_the_decoded_weights(checkpoint, monkeypatch, kernel_proofs):
     _, output, _, _ = checkpoint
     model, layers = _load(output)
     tokens = mx.array([[1, 5, 9, 2, 30, 7]])
-    # As loaded, in the checkpoint's bfloat16: each format layer's rows, as
-    # the model calls them (a prefill's rows, a stack's pairs), are the
-    # float32 rows of the same call rounded once. No bound holds between
-    # this forward and a float32 one for every set of weights: the router's
-    # top 2 jumps where two of its gates tie (gaps of 0.0003 occur on these
-    # tokens), and a token's error in bfloat16 depends on the weights, in a
-    # model of dense layers as much as in this one.
+    # As loaded, in the checkpoint's bfloat16: single-row FormatLinear calls
+    # and FormatSwitchLinear decode calls stay bitwise equal to their float32
+    # call rounded once, while multi-row FormatLinear calls (here 6 rows) take
+    # oMLX's scheduled tile/wide kernels (reordered FP32 accumulation) and are
+    # held to numerics contract C2 (rel_l2 <= 1.05x the float32-Dot baseline
+    # + 1e-6 against the decoded float32 matmul). No bound holds between this
+    # forward and a float32 one for every set of weights: the router's top 2
+    # jumps where two of its gates tie (gaps of 0.0003 occur on these tokens),
+    # and a token's error in bfloat16 depends on the weights, in a model of
+    # dense layers as much as in this one.
     calls = _calls(monkeypatch)
-    served = model(tokens)
+    with testing.layer_calls() as routed_calls:
+        served = model(tokens)
+        mx.eval(served)
     assert served.shape == (1, 6, 64) and mx.isfinite(served).all()
     assert {type(layer) for layer, *_ in calls} == {FormatLinear, FormatSwitchLinear}
     monkeypatch.undo()
+    # Assert proof outcomes BEFORE the float32 and 1-row calls below so a
+    # failed or silently declined multi-row tile route cannot hide behind Dot.
+    # Load-time warm-up may populate Proof.ran for 1-row Dot ahead of serving;
+    # requiring executed graphs + zero FormatLinear Dot/decode layer_calls
+    # verifies every 6-row FormatLinear call ran through its compiled Tile.
+    assert_proof_ran(
+        kernel_proofs,
+        LINEAR_TILE_PROOFS,
+        face_prefix="oqel_",
+        label="checkpoint multi-row bfloat16 FormatLinear",
+        executed=True,
+    )
+    assert_no_proof_ran(
+        kernel_proofs,
+        LINEAR_DOT_PROOFS,
+        face_prefix="oqel_",
+        label="checkpoint multi-row bfloat16 Dot fallback",
+        executed_only=True,
+    )
+    linear_fallbacks = [
+        call for call in routed_calls if isinstance(call.layer, FormatLinear)
+    ]
+    assert (
+        not linear_fallbacks
+    ), f"multi-row bfloat16 FormatLinear fell back to Dot/decode: {linear_fallbacks}"
+    assert_proof_ran(
+        kernel_proofs,
+        SWITCH_DOT_PROOFS,
+        face_prefix="oqel_",
+        label="checkpoint FormatSwitchLinear",
+        executed=True,
+    )
+    saw_multi_row_linear = False
     for layer, x, args, kwargs, y in calls:
         assert x.dtype == y.dtype == mx.bfloat16
         rows = layer(x.astype(mx.float32), *args, **kwargs)
         assert rows.dtype == mx.float32
-        assert mx.array_equal(float_bits(y), float_bits(rows.astype(mx.bfloat16)))
+        if isinstance(layer, FormatLinear) and x.size // layer.input_dims > 1:
+            saw_multi_row_linear = True
+            assert "bias" not in layer
+            fp32_ref = x.astype(mx.float32) @ decoded(layer).T
+            assert_c2(y, rows.astype(mx.bfloat16), fp32_ref)
+            # Single-row on the same layer stays bitwise with the Dot face.
+            x0 = x.reshape(-1, layer.input_dims)[:1].reshape(
+                (1,) * (x.ndim - 1) + (layer.input_dims,)
+            )
+            y0 = layer(x0)
+            r0 = layer(x0.astype(mx.float32))
+            assert mx.array_equal(float_bits(y0), float_bits(r0.astype(mx.bfloat16)))
+        else:
+            assert mx.array_equal(float_bits(y), float_bits(rows.astype(mx.bfloat16)))
+    assert saw_multi_row_linear
     # The same model over MLX's dense layers of the decoded weights, both in
     # float32: what separates them is the rounding of the rows' sums.
     reference, _ = _load(output)
@@ -227,7 +300,27 @@ def test_a_forward_pass_is_the_decoded_weights(checkpoint, caplog, monkeypatch):
     assert mx.isfinite(want).all() and mx.abs(want).max() > 1e-3
     # The furthest logit met is at 1.3e-6 of the largest (M3 Ultra).
     assert mx.abs(logits - want).max() <= 1e-5 * mx.abs(want).max()
-    assert not [r for r in caplog.records if r.name == "omlx.formats.linear"]
+    assert_proof_ran(
+        kernel_proofs,
+        LINEAR_DOT_PROOFS,
+        face_prefix="oqel_",
+        label="checkpoint 1-row and float32 FormatLinear",
+        executed=True,
+    )
+    assert_proof_ran(
+        kernel_proofs,
+        LINEAR_TILE_PROOFS,
+        face_prefix="oqel_",
+        label="checkpoint multi-row bfloat16 FormatLinear",
+        executed=True,
+    )
+    assert_proof_ran(
+        kernel_proofs,
+        SWITCH_DOT_PROOFS,
+        face_prefix="oqel_",
+        label="checkpoint FormatSwitchLinear",
+        executed=True,
+    )
 
 
 def test_oqel_checkpoint_uses_its_declared_codes_and_scales(checkpoint):
@@ -238,7 +331,7 @@ def test_oqel_checkpoint_uses_its_declared_codes_and_scales(checkpoint):
     for name in entries:
         prefix = name + "."
         stored = {
-            key[len(prefix):]: value
+            key[len(prefix) :]: value
             for key, value in tensors.items()
             if key.startswith(prefix)
         }

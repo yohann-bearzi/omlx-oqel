@@ -184,3 +184,99 @@ def face_rows(layer, x, rows=None, packs=(4, 0), fmt=FORMAT):
 def bits(a):
     """A float array's bits."""
     return a.view(mx.uint32 if a.dtype == mx.float32 else mx.uint16)
+
+
+def rel_l2(y, ref):
+    """||y - ref|| / max(||ref||, 1e-30) in float32."""
+    y = y.astype(mx.float32).reshape(-1)
+    ref = ref.astype(mx.float32).reshape(-1)
+    return float(
+        (mx.linalg.norm(y - ref) / mx.maximum(mx.linalg.norm(ref), 1e-30)).item()
+    )
+
+
+def assert_c2(got, base, ref):
+    """Numerics contract C2 (specs/numerics-contract.md): finite output with
+    rel_l2(got, ref) <= 1.05 * rel_l2(base, ref) + 1e-6 against the float32
+    reference on the same decoded weights."""
+    assert (
+        got.shape == base.shape == ref.shape
+    ), f"C2 shape mismatch: {got.shape} vs {base.shape} vs {ref.shape}"
+    assert bool(
+        mx.all(mx.isfinite(got.astype(mx.float32))).item()
+    ), "C2 failed: non-finite output"
+    assert bool(
+        mx.all(mx.isfinite(base.astype(mx.float32))).item()
+    ), "C2 failed: non-finite baseline"
+    assert bool(
+        mx.all(mx.isfinite(ref.astype(mx.float32))).item()
+    ), "C2 failed: non-finite reference"
+    rn, rb = rel_l2(got, ref), rel_l2(base, ref)
+    limit = 1.05 * rb + 1e-6
+    assert rn <= limit, f"C2 rel_l2 {rn:.6e} > 1.05 * {rb:.6e} + 1e-6 ({limit:.6e})"
+
+
+LINEAR_DOT_PROOFS = frozenset({"format_linear"})
+LINEAR_TILE_PROOFS = frozenset({"format_linear_tile_nax", "format_linear_tile_steel"})
+SWITCH_DOT_PROOFS = frozenset({"format_switch_linear"})
+SWITCH_TILE_PROOFS = frozenset({"format_switch_tile_nax", "format_switch_tile_steel"})
+
+
+def _matches_proof(key, routes, face_prefix):
+    return key[0] in routes and (
+        face_prefix is None or getattr(key[1], "key", "").startswith(face_prefix)
+    )
+
+
+def assert_no_failed_proofs(proofs):
+    """Fail if any proof in ``proofs`` failed or retired."""
+    failed = [key for key, proof in proofs.items() if proof.failed]
+    assert not failed, f"compiled format kernel proof failed: {failed}"
+
+
+def assert_proof_ran(
+    proofs, routes, *, face_prefix=None, label="format kernel", executed=False
+):
+    """Fail if any proof in ``proofs`` failed/retired, if no matching proof on
+    ``routes`` ran, or if any matching proof on ``routes`` stayed unrun.
+
+    When ``executed`` is true, every matching proof must also have recorded a
+    compiled graph in ``proof.graphs`` (not merely a load-time ``Proof.ran``
+    warm-up entry)."""
+    assert_no_failed_proofs(proofs)
+    matched = [
+        (key, proof)
+        for key, proof in proofs.items()
+        if _matches_proof(key, routes, face_prefix)
+    ]
+    summary = [
+        (
+            (k[0], getattr(k[1], "key", None), bool(p.ran), bool(p.graphs), p.failed)
+            if executed
+            else (k[0], getattr(k[1], "key", None), bool(p.ran), p.failed)
+        )
+        for k, p in matched
+    ]
+    assert matched and all(
+        proof.ran and (not executed or bool(proof.graphs)) and not proof.failed
+        for _, proof in matched
+    ), f"{label} did not prove every kernel on {sorted(routes)} (matched: {summary})"
+
+
+def assert_no_proof_ran(
+    proofs, routes, *, face_prefix=None, label="fallback", executed_only=False
+):
+    """Fail if any proof in ``proofs`` failed/retired, or if any matching proof
+    on ``routes`` ran (e.g. a silent retirement to Dot).
+
+    When ``executed_only`` is true, allow load-time ``Proof.ran`` warm-up
+    entries while still failing if any matching proof executed a compiled
+    graph (non-empty ``proof.graphs``)."""
+    assert_no_failed_proofs(proofs)
+    ran = [
+        key
+        for key, proof in proofs.items()
+        if _matches_proof(key, routes, face_prefix)
+        and (bool(proof.graphs) if executed_only else bool(proof.ran))
+    ]
+    assert not ran, f"unexpected {label} proof ran: {ran}"

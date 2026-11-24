@@ -37,6 +37,23 @@ def dot_defects():
         yield defects
 
 
+@pytest.fixture(autouse=True)
+def kernel_proofs():
+    """Give each test a fresh proof registry (``testing.fresh_proofs``) and
+    fail on teardown if any compiled format kernel proof failed or retired."""
+    with testing.fresh_proofs() as proofs:
+        yield proofs
+    failed = [key for key, proof in proofs.items() if proof.failed]
+    assert not failed, f"compiled format kernel proof failed: {failed}"
+
+
+@pytest.fixture
+def monkeypatch(dot_defects, kernel_proofs, monkeypatch):
+    """Run pytest's monkeypatch inside omlx.formats.testing's blocks so any
+    patch is undone before their registries are restored."""
+    return monkeypatch
+
+
 @pytest.fixture(scope="session")
 def source(tmp_path_factory):
     """A tiny Qwen3.5 MoE checkpoint in bfloat16, with a tokenizer of
