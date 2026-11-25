@@ -11,7 +11,6 @@ with the rows a kernel computes together.
 """
 
 import re
-import struct
 from dataclasses import replace
 from fractions import Fraction
 
@@ -78,11 +77,7 @@ def test_a_layer_gets_the_face_of_its_bits(bits):
     layer = _layer(bits, 8, 64)
     face = FORMAT.dot(layer, 64, 8)
     expected_key = "oqel_b4p" if bits == 4 else f"oqel_b{bits}"
-    expected_tables = (
-        (Table("pairs", mx.uint32, omlx_oqel.face._pair_values(tuple(FORMAT.spec.levels(4)))),)
-        if bits == 4
-        else (Table("levels", mx.float16, tuple(FORMAT.spec.levels(bits))),)
-    )
+    expected_tables = (Table("levels", mx.float16, tuple(FORMAT.spec.levels(bits))),)
     assert face == Dot(
         key=expected_key,
         source=face.source,
@@ -155,9 +150,7 @@ def test_a_width_s_metal_is_its_own_lines_of_the_source(bits):
     if bits == 4:
         psource = FORMAT.dot(_layer(4, 8, 64), 64, 8).source
         assert "//" not in psource and "\n " not in psource
-        assert len(psource.split("\n")) == len(
-            omlx_oqel.face._PAIRS_SOURCE.split("\n")
-        )
+        assert len(psource.split("\n")) == len(omlx_oqel.face._VPT8_SOURCE.split("\n"))
 
 
 def test_a_layout_the_faces_do_not_cover_has_none():
@@ -331,8 +324,8 @@ def test_a_face_declares_its_layout_s_table_and_checks_nothing_of_it(bits):
     assert "LEVELS" not in face.source
     if bits == 4:
         pface = FORMAT.dot(_layer(4, 8, 256), 256, 8)
-        assert [t.name for t in pface.tables] == ["pairs"]
-        assert "omlx_table<uint32_t, 256> pairs;" in pface.source
+        assert [(t.name, t.dtype, tuple(t.values)) for t in pface.tables] == want
+        assert "omlx_table<half, 16> levels;" in pface.source
         assert "LEVELS" not in pface.source
 
 
@@ -422,11 +415,27 @@ def test_a_format_of_other_tables_has_faces_of_its_own_levels():
         assert mx.array_equal(rows, want) and not mx.array_equal(rows, default)
 
 
-def test_a_format_of_other_4bit_table_has_pair_face_of_its_own_levels():
-    # Its pair face is keyed by its table and packs its own levels.
+def test_a_format_of_other_4bit_table_has_vpt8_face_of_its_own_levels():
+    # Its 4-bit vpt=8 face is keyed by its table and stages its own 16 half levels.
     table = codebook.Table(
-        (-120, -104, -88, -72, -56, -40, -24, -8,
-         8, 24, 40, 56, 72, 88, 104, 120)
+        (
+            -120,
+            -104,
+            -88,
+            -72,
+            -56,
+            -40,
+            -24,
+            -8,
+            8,
+            24,
+            40,
+            56,
+            72,
+            88,
+            104,
+            120,
+        )
     )
     other = OQeLFormat(codebook.Layout(tables=(table,)))
     layer, x = _exact(4, 640), _inputs(640)
@@ -434,7 +443,9 @@ def test_a_format_of_other_4bit_table_has_pair_face_of_its_own_levels():
     face = other.dot(layer, 640, 16)
     assert re.fullmatch("oqel_b4pt[0-9a-f]{8}", face.key)
     assert face != FORMAT.dot(layer, 640, 16)
-    assert "omlx_table<uint32_t, 256> pairs;" in face.source
+    (declared,) = face.tables
+    assert declared == Table("levels", mx.float16, tuple(other.spec.levels(4)))
+    assert "omlx_table<half, 16> levels;" in face.source
     want = decoded(layer, fmt=other) @ x
     for packs in PACKS:
         rows = face_rows(layer, x, packs=packs, fmt=other)
@@ -457,7 +468,10 @@ def test_rows_of_other_activations_are_the_float32_rows_rounded(bits, k, dtype):
 
 
 def test_a_k_the_face_does_not_cover_fails_to_compile_in_words():
-    for k, template in ((512, omlx_oqel.face._SOURCE), (64, omlx_oqel.face._PAIRS_SOURCE)):
+    for k, template in (
+        (512, omlx_oqel.face._SOURCE),
+        (64, omlx_oqel.face._VPT8_SOURCE),
+    ):
         face = FORMAT.dot(_layer(4, 8, k), k, 8)
         kept = tensors(0, 8, 48, 4)
         operands = [kept[name] for name in ("codes", *face.tensors)]
@@ -517,49 +531,38 @@ def test_zero_and_negative_row_scales_match_decode(bits, k):
     assert mx.array_equal(mx.sign(rows[2:5]), mx.sign(want[2:5]))
 
 
-def test_pair_face_reads_table_through_operator_brackets():
-    """The pair table is read through its contract, and its packed words are
-    bitcast to half2: no private member, no pointer cast."""
+def test_vpt8_face_reads_table_through_operator_brackets():
+    """The 4-bit vpt=8 face reads its 16-entry half table through operator[]
+    and unpacks all eight codes from one aligned uint32_t word."""
     pface = FORMAT.dot(_layer(4, 8, 64), 64, 8)
     assert ".at" not in pface.source
-    assert "as_type<half2>(" in pface.source
+    assert "omlx_table<half, 16> levels;" in pface.source
+    assert "const device uint32_t* q;" in pface.source
 
 
-def test_pair_face_refuses_k_multiple_of_512():
-    """The pair face is a vpt=8 face: a K of whole 512-wide blocks would size
-    the lane's buffers for 16 inputs and read past them."""
+def test_vpt8_face_refuses_k_multiple_of_512():
+    """The 4-bit vpt=8 face serves widths with K % 512 != 0: a multiple of 512
+    would size the lane's buffers for 16 inputs and read past them."""
     pface = FORMAT.dot(_layer(4, 8, 64), 64, 8)
     kept = tensors(0, 8, 512, 4)
     operands = [kept[name] for name in ("codes", *pface.tensors)]
     with pytest.raises(RuntimeError) as failure:
         mx.eval(testing.dot_rows(pface, operands, mx.ones((512,)), 8))
-    assert "pair face serves vpt=8 widths" in str(failure.value)
+    assert "vpt=8 face serves vpt=8 widths" in str(failure.value)
 
 
-def test_half_level_and_4bit_vpt8_pair_tables_are_bit_exact():
+def test_half_level_tables_are_bit_exact_on_all_geometries():
     """Level tables are staged in float16 (exact for all [-128, 127] codebook
-    levels), and 4-bit vpt=8 faces stage a 256-entry packed half2 pair table
-    (1024 bytes) while keeping every float32 product bit-identical to decode."""
-    for bits in (2, 3):
+    levels) across every bit width and lane geometry, including 4-bit vpt=8
+    (32 bytes instead of the replaced 1024-byte pair table)."""
+    for bits in (2, 3, 4):
         f8 = FORMAT.dot(_layer(bits, 8, 64), 64, 8)
         f16 = FORMAT.dot(_layer(bits, 8, 512), 512, 8)
-        assert f8.tables == (Table("levels", mx.float16, tuple(FORMAT.spec.levels(bits))),)
-        assert f16.tables == f8.tables
-    f4_16 = FORMAT.dot(_layer(4, 8, 512), 512, 8)
-    assert f4_16.tables == (Table("levels", mx.float16, tuple(FORMAT.spec.levels(4))),)
-    f4_8 = FORMAT.dot(_layer(4, 8, 640), 640, 8)
-    assert len(f4_8.tables) == 1
-    assert f4_8.tables[0].name == "pairs"
-    assert f4_8.tables[0].dtype == mx.uint32
-    levels4 = tuple(FORMAT.spec.levels(4))
-    assert len(f4_8.tables[0].values) == 256
-    # Every packed word, from an independent struct reference: the low nibble
-    # is the first value, the high nibble the second.
-    for b, packed in enumerate(f4_8.tables[0].values):
-        lo, hi = struct.unpack("<ee", struct.pack("<I", packed))
-        assert (lo, hi) == (levels4[b & 15], levels4[b >> 4])
-    # All 256 byte pairs in one matrix of powers of two, row scales 2^15: the
-    # table's every entry, read by the kernel, is decode's product.
+        want = (Table("levels", mx.float16, tuple(FORMAT.spec.levels(bits))),)
+        assert f8.tables == want
+        assert f16.tables == want
+    # All 256 byte pairs in one matrix of powers of two, row scales 2^15: every
+    # nibble pair decoded from the 32-bit word is decode's product.
     codes = mx.array(np.arange(256, dtype=np.uint8).view(np.uint32).reshape(8, 8))
     kept = tensors(0, 8, 64, 4)
     kept["codes"] = codes
@@ -576,3 +579,96 @@ def test_half_level_and_4bit_vpt8_pair_tables_are_bit_exact():
         serial = mx.stack([testing.dot_rows(face, operands, x, 8, (1, 0)) for x in xs])
         shared = testing.shared_rows(face, operands, xs, 8, rps=2, unrolled=True)
         assert mx.array_equal(float_bits(shared), float_bits(serial))
+
+
+def test_4bit_vpt8_uses_16_entry_half_table_and_u32_load():
+    """4-bit vpt=8 faces (e.g. down_proj K=640) stage the 32 B 16-entry half
+    level table instead of the 1024 B 256-entry pair table and read packed
+    codes as 32-bit words without byte-pointer loads."""
+    from omlx.formats import kernels
+
+    face = FORMAT.dot(_layer(4, 8, 640), 640, 8)
+    levels4 = tuple(FORMAT.spec.levels(4))
+    assert face.tables == (Table("levels", mx.float16, levels4),)
+    assert kernels.table_bytes(face) == 32
+    assert "omlx_table<half, 16> levels;" in face.source
+    assert "half w[VPT];" in face.source
+    assert "omlx_table<uint32_t, 256>" not in face.source
+    assert "(const device uint8_t*)r.q" not in face.source
+    assert not hasattr(omlx_oqel.face, "_pair_values")
+
+
+def test_vpt8_metal_states_group_rule_in_words():
+    """The 4-bit vpt=8 Metal face rejects GROUP not divisible by VPT."""
+    layer = _layer(4, 8, 64)
+    face = FORMAT.dot(layer, 64, 8)
+    old = "constant constexpr int GROUP = 16;"
+    new = "constant constexpr int GROUP = 12;"
+    assert face.source.count(old) == 1
+    other = replace(
+        face, key="oqel_b4p_bad_group", source=face.source.replace(old, new)
+    )
+    operands = [layer[name] for name in ("codes", *face.tensors)]
+    with pytest.raises(RuntimeError) as failure:
+        mx.eval(testing.dot_rows(other, operands, mx.ones((64,)), 8))
+    said = "oqel dot face: a lane's inputs of a block lie in one group, under one scale"
+    assert said in " ".join(str(failure.value).split())
+
+
+@pytest.mark.parametrize("k", [32, 64, 96, 256, 288, 320, 640, 768])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16, mx.float16])
+def test_4bit_vpt8_c2_fp32_ref_all_widths_and_dtypes(k, dtype):
+    """Every 4-bit vpt=8 width and activation dtype satisfies C2 against the
+    float32 decoded reference, matches shared_rows bit for bit, and stages
+    the 32 B 16-entry half table."""
+    from omlx.formats import kernels
+
+    n = 16
+    layer = _layer(4, n, k, seed=200 + k)
+    face = FORMAT.dot(layer, k, n)
+    assert kernels.table_bytes(face) == 32
+    operands = [layer[name] for name in ("codes", *face.tensors)]
+    rng = np.random.RandomState(300 + k)
+    x = mx.array((rng.standard_normal(k) / 256.0).astype(np.float32)).astype(dtype)
+    w_dec = decoded(layer).astype(mx.float32)
+    ref_f32 = (w_dec @ x.astype(mx.float32)).astype(mx.float32)
+    ref_cast = ref_f32.astype(dtype).astype(mx.float32)
+    got = testing.dot_rows(face, operands, x, n, (4, 0))
+    # Bitwise parity against the generic _SOURCE code-order fma chain (identical
+    # arithmetic to the replaced pair face) across float32, bfloat16, float16.
+    generic_ref = Dot(
+        key="oqel_b4_generic_vpt8_ref",
+        source=omlx_oqel.face._lines(4)
+        .replace("__KEY__", "oqel_b4_generic_vpt8_ref")
+        .replace("__BITS__", "4")
+        .replace("__GROUP__", str(codebook.GROUP))
+        .replace("__COUNT__", "16")
+        .replace("__CONTRACT__", str(omlx_oqel.face.CONTRACT)),
+        type="omlx_oqel_b4_generic_vpt8_ref::Dot",
+        tensors=FORMAT.tensors,
+        tables=face.tables,
+        vpt=8,
+        reads=omlx_oqel.face._READS,
+    )
+    ref_face = testing.dot_rows(generic_ref, operands, x, n, (4, 0))
+    mx.eval(ref_f32, ref_cast, got, ref_face)
+    assert mx.isfinite(ref_cast).all() and mx.isfinite(got).all()
+    assert mx.array_equal(float_bits(got), float_bits(ref_face))
+    ref_np = np.array(ref_f32, dtype=np.float64)
+    cast_np = np.array(ref_cast, dtype=np.float64)
+    got_np = np.array(got.astype(mx.float32), dtype=np.float64)
+    denom = max(float(np.linalg.norm(ref_np)), 1e-30)
+    rl2_got = float(np.linalg.norm(got_np - ref_np) / denom)
+    rl2_cast = float(np.linalg.norm(cast_np - ref_np) / denom)
+    assert np.isfinite(rl2_got) and np.isfinite(rl2_cast)
+    assert rl2_got <= 1.05 * rl2_cast + 1e-6
+    xs = mx.array((rng.standard_normal((3, k)) / 256.0).astype(np.float32)).astype(
+        dtype
+    )
+    serial = mx.stack(
+        [testing.dot_rows(face, operands, xs[i], n, (1, 0)) for i in range(3)]
+    )
+    shared = testing.shared_rows(face, operands, xs, n, rps=2, unrolled=True)
+    mx.eval(serial, shared)
+    assert mx.isfinite(serial).all()
+    assert mx.array_equal(float_bits(shared), float_bits(serial))

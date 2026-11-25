@@ -14,7 +14,6 @@ and 8 (half a group) otherwise: the walk of MLX's own quantized mat-vec,
 whose last, partial block then has lanes of 8.
 """
 
-import struct
 from functools import cache
 
 import mlx.core as mx
@@ -230,10 +229,12 @@ struct Dot {
 }
 """
 
-# Four-bit vpt=8 face (e.g., down_proj K=640): stages a 256-entry packed half2
-# byte-pair table (1024 bytes, exact for all signed-int8 codebook levels) so
-# each code byte decodes two weights in one threadgroup load with no shifts.
-_PAIRS_SOURCE = r"""
+# Four-bit vpt=8 face (e.g., down_proj K=640): stages the 16-entry float16
+# level table (32 bytes, avoiding the 1024-byte 256-entry pair table's
+# threadgroup bank contention across 11 simdgroups in window_down) and reads
+# all eight 4-bit codes in one aligned 32-bit word while preserving the exact
+# code-order float32 fma chain (bitwise identical to the replaced pair face).
+_VPT8_SOURCE = r"""
 namespace omlx___KEY__ {
 using namespace metal;
 
@@ -251,7 +252,7 @@ struct Dot {
   const device uint8_t* codes;
   const device uint8_t* group_scales;
   const device bfloat16_t* row_scales;
-  omlx_table<uint32_t, 256> pairs;
+  omlx_table<half, 16> levels;
 
   template <int K>
   struct Lanes {
@@ -261,7 +262,7 @@ struct Dot {
         "a K its face");
     static_assert(
         K % 512 != 0,
-        "oqel dot face: pair face serves vpt=8 widths (K not a multiple of 512)");
+        "oqel dot face: vpt=8 face serves vpt=8 widths (K not a multiple of 512)");
     static constant constexpr int VPT = 8;
     static_assert(
         GROUP % VPT == 0,
@@ -274,18 +275,18 @@ struct Dot {
     const device uint32_t* q;
     const device uint8_t* s;
     const device bfloat16_t* rs;
-    omlx_table<uint32_t, 256> lv;
+    omlx_table<half, 16> lv;
 
     Lanes(Dot m, size_t row, uint lane)
         : q((const device uint32_t*)m.codes + row * ROW_UNITS + lane * UNITS),
           s(m.group_scales + row * ROW_GROUPS + lane * VPT / GROUP),
           rs(m.row_scales + row),
-          lv(m.pairs) {}
+          lv(m.levels) {}
 
     struct Row {
       const device uint32_t* q;
       const device uint8_t* s;
-      omlx_table<uint32_t, 256> lv;
+      omlx_table<half, 16> lv;
     };
     Row row(int r) const {
       return {q + r * ROW_UNITS, s + r * ROW_GROUPS, lv};
@@ -307,54 +308,40 @@ struct Dot {
     }
 
     struct Decoded {
-      half2 p[VPT / 2];
+      half w[VPT];
       float scale;
     };
     template <int... I>
-    static METAL_FUNC void decode_pairs(
-        omlx_ints<I...>, omlx_table<uint32_t, 256> lv, const device uint8_t* bp,
-        thread Decoded& d) {
-      ((d.p[I] = as_type<half2>(lv[bp[I]])), ...);
+    static METAL_FUNC void decode_word(
+        omlx_ints<I...>, omlx_table<half, 16> lv, uint w, thread Decoded& d) {
+      ((d.w[I] = lv[(w >> (4 * I)) & 15u]), ...);
     }
     static Decoded decode(Row r) {
       Decoded d;
-      const device uint8_t* bp = (const device uint8_t*)r.q;
-      decode_pairs(omlx_iota<VPT / 2>(), r.lv, bp, d);
+      decode_word(omlx_iota<VPT>(), r.lv, *r.q, d);
       d.scale = group_scale(*r.s);
       return d;
     }
     template <int... I>
-    static METAL_FUNC float dot_pairs(
+    static METAL_FUNC float dot_levels(
         omlx_ints<I...>, thread const Decoded& d, thread const float* xt) {
       float sum = 0.0f;
-      ((sum = metal::fma(xt[2 * I], float(d.p[I].x), sum),
-        sum = metal::fma(xt[2 * I + 1], float(d.p[I].y), sum)),
-       ...);
+      ((sum = metal::fma(xt[I], float(d.w[I]), sum)), ...);
       return sum;
     }
     __OMLX_READ_APPLY__ {
-      return metal::fma(d.scale, dot_pairs(omlx_iota<VPT / 2>(), d, xt), acc);
-    }
-    template <int I>
-    static METAL_FUNC float madd_pair(
-        float sum, omlx_table<uint32_t, 256> lv, const device uint8_t* bp,
-        thread const float* xt) {
-      const half2 p = as_type<half2>(lv[bp[I]]);
-      sum = metal::fma(xt[2 * I], float(p.x), sum);
-      return metal::fma(xt[2 * I + 1], float(p.y), sum);
+      return metal::fma(d.scale, dot_levels(omlx_iota<VPT>(), d, xt), acc);
     }
     template <int... I>
-    static METAL_FUNC float madd_pairs(
-        omlx_ints<I...>, omlx_table<uint32_t, 256> lv, const device uint8_t* bp,
-        thread const float* xt) {
+    static METAL_FUNC float madd_word(
+        omlx_ints<I...>, omlx_table<half, 16> lv, uint w, thread const float* xt) {
       float sum = 0.0f;
-      ((sum = madd_pair<I>(sum, lv, bp, xt)), ...);
+      ((sum = metal::fma(xt[I], float(lv[(w >> (4 * I)) & 15u]), sum)), ...);
       return sum;
     }
     __OMLX_READ_MADD__ {
       const float scale = group_scale(*r.s);
-      const device uint8_t* bp = (const device uint8_t*)r.q;
-      return metal::fma(scale, madd_pairs(omlx_iota<VPT / 2>(), r.lv, bp, xt), acc);
+      return metal::fma(scale, madd_word(omlx_iota<VPT>(), r.lv, *r.q, xt), acc);
     }
     float finish(int r, float sum) const { return sum * float(rs[r]); }
   };
@@ -368,11 +355,6 @@ def _compact(source: str) -> str:
         "" if line.lstrip().startswith("//") else line.strip()
         for line in source.split("\n")
     )
-
-
-def _pair_values(values: tuple[float, ...]) -> tuple[int, ...]:
-    bits16 = tuple(struct.unpack("<H", struct.pack("<e", float(v)))[0] for v in values)
-    return tuple(bits16[b & 15] | (bits16[b >> 4] << 16) for b in range(256))
 
 
 def _lines(bits: int) -> str:
@@ -395,21 +377,21 @@ def dot(bits: int, layout: codebook.Layout, vpt: int) -> Dot:
     """The dot face of ``bits``-bit codes in ``layout``, in its own
     namespace: its levels are a float16 table (exact for all [-128, 127]
     codebook integers) that the format declares and oMLX stages; 4-bit vpt=8
-    faces stage a 256-entry packed half2 pair table (1024 bytes) for zero-shift
-    byte-pair lookup. It is exact for activations of any float type: it
-    computes in float32 and reads no tensor of theirs."""
+    faces read all eight 4-bit codes in one aligned 32-bit word against the
+    same 16-entry float16 table (32 bytes). It is exact for activations of any
+    float type: it computes in float32 and reads no tensor of theirs."""
     values = tuple(layout.levels(bits))
     if bits == 4 and vpt == 8:
         key = f"oqel_b4p{layout.tag}"
         return Dot(
             key=key,
-            source=_compact(_PAIRS_SOURCE)
+            source=_compact(_VPT8_SOURCE)
             .replace("__KEY__", key)
             .replace("__GROUP__", str(codebook.GROUP))
             .replace("__CONTRACT__", str(CONTRACT)),
             type=f"omlx_{key}::Dot",
             tensors=("group_scales", "row_scales"),
-            tables=(Table("pairs", mx.uint32, _pair_values(values)),),
+            tables=(Table("levels", mx.float16, values),),
             vpt=vpt,
             reads=_READS,
         )
