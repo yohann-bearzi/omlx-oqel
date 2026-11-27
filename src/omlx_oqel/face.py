@@ -435,17 +435,17 @@ struct Tile {
 
     const device uint8_t* codes;
     const device uint8_t* scales;
-    float row_scale;
+    const device bfloat16_t* row_scales;
     Levels levels;
     Runs(Tile m, size_t row)
         : codes(m.codes + row * (K / RUN * BITS)),
           scales(m.group_scales + row * (K / GROUP)),
-          row_scale(float(m.row_scales[row])), levels(m.levels) {}
+          row_scales(m.row_scales + row), levels(m.levels) {}
 
     P params(int group) const {
       const uint b = scales[group];
       const ushort raw = ushort(((b & 0x80u) << 8) | ((b & 0x7fu) << 5));
-      return {float(as_type<half>(raw)) * row_scale, levels};
+      return {float(as_type<half>(raw)) * float(row_scales[0]), levels};
     }
     Codes fetch(int run) const {
       const device uint8_t* p = codes + run * BITS;
@@ -466,7 +466,7 @@ struct Tile {
 @cache
 def tile(bits: int, layout: codebook.Layout) -> Tile:
     """Read eight packed codes per run and one scale byte per group of 16."""
-    key = f"oqel_tile_b{bits}"
+    key = f"oqel_tile_b{bits}{layout.tag}"
     source = (
         _TILE_SOURCE.replace("__KEY__", key)
         .replace("__BITS__", str(bits))
