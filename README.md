@@ -61,7 +61,7 @@ python -m pip install .
 oMLX logs the plugin at INFO when it first uses its formats:
 
 ```
-quant format plugin oqel (omlx-oqel 0.2.0) registered oqel
+quant format plugin oqel (omlx-oqel 0.3.0) registered oqel
 ```
 
 The command below logs at INFO. From Python, the line shows after `logging.basicConfig(level=logging.INFO)`.
@@ -99,7 +99,7 @@ What is written in the format is a matrix, or a stack of matrices:
 Everything else is written as oQe writes it: MLX's affine tensors at the bits oQ chose (5 bits and more, embeddings, tables). A tensor that the source ships quantized (MXFP4, MXFP8) is passed through as it is when oQ would give it no fewer bits. The checkpoint records what reads it, with the layout's record (its revision, groups, scale byte and level tables):
 
 ```json
-"omlx_quant_formats": {"oqel": {"plugin": "omlx-oqel 0.2.0", "contract": 1, "record": {"revision": 1, ...}}}
+"omlx_quant_formats": {"oqel": {"plugin": "omlx-oqel 0.3.0", "contract": 1, "record": {"revision": 1, ...}}}
 ```
 
 and each layer in the format has its entry in the quantization config:
