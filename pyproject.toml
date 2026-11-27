@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omlx-oqel"
-version = "0.3.0"
+version = "0.4.0"
 description = "oQeL: Lloyd-codebook quant formats (oQ2eL, oQ3eL, oQ4eL) for oMLX, as a plugin"
 readme = "README.md"
 license = "Apache-2.0"
